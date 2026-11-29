@@ -76,8 +76,16 @@ export struct DownloadPage {
                   .fontSize(13).fontColor('#E53935')
                   .padding({ right: 4, top: 4, bottom: 4 })
                   .onClick(() => {
-                    this.dl.removeAll();
-                    this.refreshDl();
+                    // 清空会真删本地视频文件(不可恢复),必须二次确认
+                    this.getUIContext().showAlertDialog({
+                      title: '清空全部下载',
+                      message: '将删除全部已下载的视频文件，删除后不可恢复。确定继续？',
+                      primaryButton: { value: '取消', action: (): void => { } },
+                      secondaryButton: { value: '清空', fontColor: '#E53935', action: (): void => {
+                        this.dl.removeAll();
+                        this.refreshDl();
+                      } }
+                    });
                   })
               }.width('100%').padding({ left: 16, right: 20, top: 4 })
             }
