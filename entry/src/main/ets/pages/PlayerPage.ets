@@ -160,6 +160,9 @@ export struct PlayerPage {
   private danmuLastSec: number = -999; // seek 检测基准
   private danmuClockAt: number = 0;    // 最近一次引擎进度回调时刻:弹幕平滑外推锚点(回调间隔大,直锚 curTime 一顿一顿)
   private danmuWCache: Map<number, number> = new Map();   // 文本宽度缓存(按条目下标,measureText 很贵)
+  private danmuDrawStart: Map<number, number> = new Map(); // 条目实际绘制起点(含泳道排队延迟,跨帧持久防抖动)
+  private danmuLaneOf: Map<number, number> = new Map();    // 条目所属泳道(跨帧持久)
+  private laneFree: number[] = [-1e9, -1e9, -1e9, -1e9, -1e9, -1e9]; // 每条泳道可入场最早时间(t 域)
   private danmu2D: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
   @Local buffering: boolean = false;   // 播放器缓冲中(START→END 之间)
   @Local bufPercent: number = 0;       // 缓冲进度 0-100
@@ -463,6 +466,9 @@ export struct PlayerPage {
     this.danmuIdx = 0;
     this.danmuLastSec = -999;
     this.danmuWCache.clear();   // 换集后下标对不上,宽度缓存作废
+    this.danmuDrawStart.clear();
+    this.danmuLaneOf.clear();
+    this.laneFree = [-1e9, -1e9, -1e9, -1e9, -1e9, -1e9];
   }
 
   // 面板搜索:关键词 → B站视频列表(失败有 toast,不再静默)
@@ -516,8 +522,10 @@ export struct PlayerPage {
     }
   }
 
-  // 弹幕重绘:播放头 = 引擎最后进度 + 距上次回调的经过时间(平滑外推)——
-  // 引擎进度回调几百 ms 一跳,直接锚 curTime 逐帧重绘就是一顿一顿;暂停冻结;seek 超 3s 重置指针
+  // 弹幕重绘:播放头 = 引擎最后进度 + 距上次回调经过时间×倍速(平滑外推,缓冲/暂停冻结)。
+  // 泳道分配跨帧持久:每条弹幕首次出现时按哈希泳道顺序挑一条"可入场"泳道,碰撞则延迟到
+  // 泳道空闲、并把实际起点存入 danmuDrawStart——之后逐帧按该起点推进,入场必从右缘开始,
+  // 杜绝"半路闪现"和"冻结-跳帧"两类鬼畜感
   private drawDanmaku(): void {
     const ctx = this.danmu2D;
     const W = Math.floor(this.areaW * this.density);
@@ -528,16 +536,26 @@ export struct PlayerPage {
     if (this.danmus.length === 0 || this.curTime <= 0 || this.resolving) { return; }
     const now = Date.now();
     let t = this.curTime;
-    if (this.isPlaying) {
-      t += Math.min((now - this.danmuClockAt) / 1000, 1.5);   // 缓冲/卡顿时最多外推 1.5s,防止弹幕飘走
+    if (this.isPlaying && !this.buffering) {
+      // 无上限外推:锚点间隔大时依旧连续;缓冲时冻结;锚点彻底丢失 10s 后冻结兜底
+      const gap = Math.min((now - this.danmuClockAt) / 1000, 10);
+      const spd = this.boost > 0 ? this.boost : this.curSpeed;
+      t += gap * spd;
     } else {
-      this.danmuClockAt = now;   // 暂停期间持续对齐锚点,恢复播放不跳变
+      this.danmuClockAt = now;   // 暂停/缓冲期间锚点对齐,恢复播放不跳变
     }
-    // seek/换集:t 跳变超 3s(后退也覆盖) → 指针归零,由下方推进重定位
-    if (Math.abs(t - this.danmuLastSec) > 3) { this.danmuIdx = 0; }
+    // seek/换集:t 跳变超 3s(后退也覆盖) → 指针归零、泳道占用与延迟起点全部作废
+    if (Math.abs(t - this.danmuLastSec) > 3) {
+      this.danmuIdx = 0;
+      this.danmuDrawStart.clear();
+      this.danmuLaneOf.clear();
+      this.laneFree = [-1e9, -1e9, -1e9, -1e9, -1e9, -1e9];
+    }
     const DUR = 8;   // 每条弹幕滚过全屏的时长(秒)
-    // 头部推进:已滚出窗口的历史弹幕直接跳过——原来每帧从 0 全量扫描几千条,是卡顿的另一半原因
+    // 头部推进:已滚出窗口的历史弹幕直接跳过,同步释放其辅助 Map
     while (this.danmuIdx < this.danmus.length && this.danmus[this.danmuIdx].t + this.dmOffset < t - DUR) {
+      this.danmuDrawStart.delete(this.danmuIdx);
+      this.danmuLaneOf.delete(this.danmuIdx);
       this.danmuIdx++;
     }
     const font = Math.floor(15 * this.density);
@@ -545,28 +563,43 @@ export struct PlayerPage {
     ctx.textBaseline = 'top';
     ctx.globalAlpha = 0.75;   // 半透明:弹幕从人物身上"透"过去,不挡脸
     const laneH = Math.max(28 * this.density, H / 6);
-    const scrollLanes: boolean[] = [];   // 泳道占用(滚动弹幕避让)
     for (let i = this.danmuIdx; i < this.danmus.length; i++) {
       const d = this.danmus[i];
-      const elapsed = t - (d.t + this.dmOffset);
-      if (elapsed < 0) { break; }   // 按出场时间升序:后面的都还没出现
-      if (elapsed > DUR) { continue; }
+      const trueStart = d.t + this.dmOffset;
+      if (trueStart > t) { break; }   // 按出场时间升序:后面的都还没出现
+      if (t - trueStart > DUR) { continue; }
       let tw = this.danmuWCache.get(i);
       if (tw === undefined) { tw = ctx.measureText(d.text).width; this.danmuWCache.set(i, tw); }
-      const scroll = d.mode !== 4 && d.mode !== 5;   // 底部/顶部固定弹幕不滚动
       ctx.fillStyle = '#000000';
-      if (scroll) {
+      if (d.mode !== 4 && d.mode !== 5) {
+        // 滚动弹幕:首次出现时挑泳道并确定实际起点(存 Map 逐帧复用,不抖动)
+        let ds = this.danmuDrawStart.get(i);
+        let lane = this.danmuLaneOf.get(i);
+        if (ds === undefined || lane === undefined) {
+          const h = Math.abs(this.simpleHash(d.text)) % 6;
+          lane = h;
+          for (let off = 1; off < 6; off++) {
+            const cand = (h + off) % 6;
+            if (this.laneFree[cand] <= trueStart) { lane = cand; break; }   // 首选空泳道立即入场
+            if (this.laneFree[cand] < this.laneFree[lane]) { lane = cand; } // 全忙时挑最早空闲的
+          }
+          ds = Math.max(trueStart, this.laneFree[lane]);
+          this.danmuDrawStart.set(i, ds);
+          this.danmuLaneOf.set(i, lane);
+        }
+        const elapsed = t - ds;
+        if (elapsed < 0) { continue; }   // 泳道延迟中:本帧不画,到点后从右缘入场(不半路闪现)
+        if (elapsed > DUR) { continue; }
         const x = W - (elapsed / DUR) * (W + tw);
-        // 泳道避让:同一泳道的前一条还没走远就不再堆叠
-        const lane = Math.abs(this.simpleHash(d.text)) % 6;
-        if (elapsed < 2 && scrollLanes[lane]) { continue; }
-        scrollLanes[lane] = true;
         const y = lane * laneH + 4;
         ctx.fillText(d.text, x + 1, y + 1);
         ctx.fillStyle = d.color;
         ctx.fillText(d.text, x, y);
+        // 占用泳道:下一条要等本条尾部离开右缘 + 0.5s 缓冲
+        this.laneFree[lane] = ds + DUR * tw / (W + tw) + 0.5;
       } else {
         // 底部/顶部固定:水平居中,驻留 4 秒
+        const elapsed = t - trueStart;
         if (elapsed > 4) { continue; }
         const x = W / 2 - tw / 2;
         const y = d.mode === 5 ? 4 : H - font - 8;
