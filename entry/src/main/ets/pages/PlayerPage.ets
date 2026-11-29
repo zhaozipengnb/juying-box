@@ -22,7 +22,7 @@ import { util } from '@kit.ArkTS';
 import { AppState } from '../state/AppState';
 import { AppSettings, VideoFit } from '../state/AppSettings';
 import { DownloadManager, DownloadItem } from '../state/DownloadManager';
-import { DanmuItem, BiliSearchItem, BiliPage, biliDanmu, biliDanmuByCid, biliSearchList, biliPagelist, dandanDanmu, logvarDanmu } from '../net/DanmuApi';
+import { DanmuItem, BiliSearchItem, BiliPage, biliDanmu, biliDanmuByCid, biliSearchList, biliPagelist, logvarDanmu } from '../net/DanmuApi';
 import { HlsAdFilterServer } from '../net/HlsAdFilterServer';
 import { SniffProxy } from '../net/SniffProxyServer';
 import { PlayHistory } from '../state/PlayHistory';
@@ -506,16 +506,6 @@ export struct PlayerPage {
       }
     } catch (e) {
       hilog.error(0x0000, 'OKV-Player', 'danmu(logvar) fail: %{public}s', e instanceof Error ? e.message : String(e));
-    }
-    try {
-      const dd = await dandanDanmu(this.movieName, this.ep.name, this.epIdx);
-      if (dd.length > 0) {
-        this.setDanmus(dd);
-        hilog.info(0x0000, 'OKV-Player', 'danmu(dandan) %{public}d', dd.length);
-        return;
-      }
-    } catch (e) {
-      hilog.error(0x0000, 'OKV-Player', 'danmu(dandan) fail: %{public}s', e instanceof Error ? e.message : String(e));
     }
     const bili = await biliDanmu(this.movieName, this.ep.name, this.epIdx);
     if (bili.length > 0) {
