@@ -11,6 +11,7 @@ import { SiteConfig } from '../model/AggModels';
 import { HomeContent, PageResult, MovieDetail, Movie, Category, Episode, PlayLine } from '../model/VideoModels';
 import { FetchText, SiteDriver } from './SiteDriver';
 import { toStr, toInt } from '../util/TypeUtil';
+import { parseJsonKeepBigIds } from '../util/Coding';
 
 // Record<string, Object> 索引取值后归一为 toStr/toInt 可接受的类型
 type JsonField = string | number | boolean | undefined;
@@ -75,11 +76,39 @@ export class CmsJsonApi implements SiteDriver {
     return dir + rawUrl;
   }
 
+  // 播放地址的来源后缀剥离（静态，供 UI/各引擎复用）：MacCMS 官方源线路的地址写成「地址$来源」，
+  // 如 …/share/xyz$ukyun——首个 $ 划分集名后，地址里还留着 $ukyun；后缀是短标识（无 / : .）。
+  // 带 query/fragment 的地址里 $ 可能是参数内容，不动。
+  static stripUrlSuffix(url: string): string {
+    const d = url.indexOf('$');
+    if (d < 0 || url.indexOf('?') >= 0 || url.indexOf('#') >= 0) { return url; }
+    const tail = url.substring(d + 1);
+    return /^[A-Za-z0-9_-]{1,32}$/.test(tail) ? url.substring(0, d) : url;
+  }
+
+  // 请求地址拼装：api 自带 query 时合并而非直接追加——配置常写 …/provide/vod/?ac=list，
+  // 直接拼会得到 ?ac=list?ac=detail，服务端把 ac 解析成非法值回默认视频列表，详情永远拿不到播放列表。
+  // api 里的 ac 剥掉（以本次请求为准），其余参数保留；同名参数不重复。
+  private apiUrl(path: string): string {
+    const q = this.site.api.indexOf('?');
+    if (q < 0) { return this.site.api + path; }
+    const base = this.site.api.substring(0, q);
+    const pairs: string[] = path.substring(1).split('&');
+    for (const kv of this.site.api.substring(q + 1).split('&')) {
+      const k = kv.split('=')[0];
+      if (kv === '' || k === 'ac') { continue; }
+      let dup = false;
+      for (const p of pairs) { if (p.split('=')[0] === k) { dup = true; break; } }
+      if (!dup) { pairs.push(kv); }
+    }
+    return base + '?' + pairs.join('&');
+  }
+
   private async getJson(path: string): Promise<Record<string, Object>> {
-    const fullUrl = `${this.site.api}${path}`;
+    const fullUrl = this.apiUrl(path);
     const text = await this.fetchText(fullUrl, this.site.header);
     try {
-      return JSON.parse(text) as Record<string, Object>;
+      return parseJsonKeepBigIds(text);
     } catch (e) {
       console.info('OKV cms JSON.parse ERR url=' + fullUrl + ' len=' + text.length + ' head=' + text.substring(0, 200));
       // 原始 parse 报错(如 "Unexpected Text in JSON")对用户无意义,翻译成人话
@@ -128,7 +157,8 @@ export class CmsJsonApi implements SiteDriver {
         if (seg === '') { continue; }
         const idx = seg.indexOf('$');
         if (idx > 0) {
-          eps.push({ name: seg.substring(0, idx), url: CmsJsonApi.resolvePlayUrl(this.site, seg.substring(idx + 1)) });
+          eps.push({ name: seg.substring(0, idx), url: CmsJsonApi.resolvePlayUrl(this.site,
+            CmsJsonApi.stripUrlSuffix(seg.substring(idx + 1))) });
         } else if (seg.length > 0) {
           // 无 '$' 分隔时地址为整段，集名用序号
           eps.push({ name: `第${eps.length + 1}集`, url: CmsJsonApi.resolvePlayUrl(this.site, seg) });

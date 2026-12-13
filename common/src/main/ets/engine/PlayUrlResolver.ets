@@ -59,6 +59,13 @@ function firstHit(re: RegExp, s: string, test: (v: string) => boolean): string {
   return '';
 }
 
+// 播放器配置里的 url 可能整体被 encodeURIComponent 编码（https%3A%2F%2F…%2Findex.m3u8）：
+// 编码的 scheme 是确凿信号，解一次再用；解码失败按原样
+function decodeIfEncoded(u: string): string {
+  if (!/%3a%2f%2f/i.test(u)) { return u; }
+  try { return decodeURIComponent(u); } catch (e) { return u; }
+}
+
 // 从播放页 HTML 里取媒体直链；取不到返回 ''
 export function extractMediaUrl(html: string, pageUrl: string): string {
   const text: string = unescapeJsUrl(html);
@@ -67,7 +74,10 @@ export function extractMediaUrl(html: string, pageUrl: string): string {
   const cfg: RegExpMatchArray | null = text.match(/player_[a-z]+\s*=\s*(\{[\s\S]{0,4000}?\})\s*[;<]/i);
   if (cfg !== null) {
     const inner: RegExpMatchArray | null = cfg[1].match(/"url"\s*:\s*"([^"]+)"/i);
-    if (inner !== null && isMedia(inner[1])) { return resolveUrl(pageUrl, inner[1].trim()); }
+    if (inner !== null) {
+      const raw: string = decodeIfEncoded(inner[1].trim());
+      if (isMedia(raw)) { return resolveUrl(pageUrl, raw); }
+    }
   }
   // var main = "/2026…/index.m3u8?sign=…" 一类赋值
   const asg: string = firstHit(VAR_ASSIGN, text, isMedia);
@@ -85,12 +95,12 @@ export function extractMediaUrl(html: string, pageUrl: string): string {
 
 /**
  * 解析播放地址：直链原样返回；播放页返回其内部媒体地址；无法确定时原样返回（由调用方兜底）。
- * depth 限制最多下钻两层解析接口，避免相互指向造成死循环。
+ * depth 限制最多下钻三层（解析接口 / 内嵌播放器页），避免相互指向造成死循环。
  */
 export async function resolvePlayUrl(url: string, fetchText: FetchText,
   headers?: Record<string, string>, depth: number = 0): Promise<string> {
   const u: string = url.trim();
-  if (u === '' || depth >= 2) { return u; }
+  if (u === '' || depth >= 3) { return u; }
   if (isDirectMedia(u)) { return u; }
   try {
     const body: string = await fetchText(u, headers);
@@ -98,6 +108,11 @@ export async function resolvePlayUrl(url: string, fetchText: FetchText,
     if (media !== '') { return media; }
     // 解析接口直接吐直链（响应体就是 m3u8 地址）
     if (isDirectMedia(body)) { return body.trim(); }
+    // 播放页再嵌一层播放器 iframe（/player/?url=…、解析站 jx 页）：跟进内层页面再解析
+    const frame: RegExpMatchArray | null = unescapeJsUrl(body).match(/<iframe[^>]+src=["'](https?:\/\/[^"']+)["']/i);
+    if (frame !== null && frame[1] !== u) {
+      return await resolvePlayUrl(frame[1], fetchText, headers, depth + 1);
+    }
   } catch (e) { /* 拉取失败：继续尝试剥 url= 参数 */ }
   const inner: string = unwrapParseQuery(u);
   if (inner !== '' && inner !== u) {

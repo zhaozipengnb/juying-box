@@ -1,5 +1,5 @@
 import { describe, it, expect } from '@ohos/hypium';
-import { utf8Encode, utf8Decode, b64encode, b64decode, stripNonB64 } from 'common';
+import { utf8Encode, utf8Decode, b64encode, b64decode, stripNonB64, parseJsonKeepBigIds } from 'common';
 
 export default function codingTest() {
   describe('CodingTest', () => {
@@ -25,6 +25,21 @@ export default function codingTest() {
     });
     it('stripNonB64', 0, () => {
       expect(stripNonB64('ab\r\nc\n d*e=')).assertEqual('abcde=');
+    });
+    it('parse_json_keep_big_ids', 0, () => {
+      // 雪花 id 超出安全整数：转成字符串保真；小整数/小数/科学计数/字符串内的数字不动
+      const obj: Record<string, Object> = parseJsonKeepBigIds(
+        '{"vod_id":641202725693948348,"n":123,"f":1.5,"e":1e16,"neg":-641202725693948348,' +
+        '"s":"id=641202725693948348","esc":"a\\"641202725693948348","a":[641202725693948348]}');
+      expect(obj['vod_id']).assertEqual('641202725693948348');
+      expect(obj['neg']).assertEqual('-641202725693948348');
+      const arr: Object[] = obj['a'] as Object[];
+      expect(arr[0]).assertEqual('641202725693948348');
+      expect(obj['n']).assertEqual(123);
+      expect(obj['f']).assertEqual(1.5);
+      expect(obj['e']).assertEqual(1e16);
+      expect(obj['s']).assertEqual('id=641202725693948348');
+      expect(obj['esc']).assertEqual('a"641202725693948348');
     });
   });
 }

@@ -11,6 +11,7 @@ import hlsAdFilterTest from './HlsAdFilter.test';
 import liveSourceParserTest from './LiveSourceParser.test';
 import drpyDriverTest from './DrpyDriver.test';
 import xmlCmsDriverTest from './XmlCmsDriver.test';
+import xbpqDriverTest from './XbpqDriver.test';
 import playUrlResolverTest from './PlayUrlResolver.test';
 import idnTest from './Idn.test';
 
@@ -28,6 +29,7 @@ export default function testsuite() {
   liveSourceParserTest();
   drpyDriverTest();
   xmlCmsDriverTest();
+  xbpqDriverTest();
   playUrlResolverTest();
   idnTest();
 }

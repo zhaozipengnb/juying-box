@@ -1,7 +1,7 @@
 // 播放页：上半播放器 + 下方滚动详情（剧名/更新至/站源/年份地区类型/导演/演员/线路+下载/选集/简介）
 // 各源给的地址有两类：媒体直链，以及 MacCMS/解析接口的网页播放页——后者起播前先用
 // resolvePlayUrl 解析成直链，避免同一个视频在「app 播放器」和「内嵌网页播放器」之间摇摆。
-// 解析不出的地址不静默降级，而是给出错误卡片（重试 / 网页播放 / 返回），由用户决定。
+// 解析不出的网页地址不直接报错，先转网页嗅探抓真实流；嗅探也不成才给出错误卡片（重试 / 网页播放 / 返回），由用户决定。
 // 线路轮循：当前线路播放失败时自动切到下一线路同集继续尝试，全部线路失败才报错。
 import { Nav, PlayerParam } from '../nav/Nav';
 import { Episode, PlayLine, MovieDetail, SiteConfig, isDirectMedia, resolvePlayUrl, siteEngine, formatDuration } from 'common';
@@ -268,6 +268,10 @@ export struct PlayerPage {
       this.startSniff(target);
     } else if (target !== '' && target !== ep.url) {
       this.playUrl = target;
+    } else if (/^https?:\/\//i.test(ep.url.trim())) {
+      // 播放页静态解析不出直链（非标准播放器配置/需解析接口/规则站播放页）：不直接判失败，
+      // 转网页嗅探抓真实流（与 drpy 源 parse=1 同一链路），失败再出错误卡片（可网页播放）
+      this.startSniff(ep.url.trim());
     } else {
       this.errMsg = '无法解析播放地址';
     }
@@ -311,6 +315,11 @@ export struct PlayerPage {
     this.sniffing = false;
     this.sniffUrl = '';
     this.sniffTimer = -1;
+    // 还有后续线路时按自动换线降级（与播放失败降级链一致）；最后一条线路保留提示
+    if (this.settings.lineAutoPlay && this.lineIdx + 1 < this.lines.length) {
+      this.tryNextLine();
+      return;
+    }
     this.errMsg = '嗅探真实地址失败，可尝试网页播放';
   }
 
