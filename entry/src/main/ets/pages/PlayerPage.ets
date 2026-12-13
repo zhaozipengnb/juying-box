@@ -1120,8 +1120,7 @@ export struct PlayerPage {
         hilog.info(0x0000, 'OKV-Player', 'onState error site=%{public}s', this.siteKey);
         if (this.siteKey === 'live') { this.tryNextChannel(); }
         else if (this.settings.lineAutoPlay) { this.tryNextLine(); }
-        else if (this.siteKey === 'live') { this.tryNextChannel(); }
-      else { this.errMsg = '播放失败,请手动切换线路重试'; }
+        else { this.errMsg = '播放失败,请手动切换线路重试'; }
       }
     };
     this.engine.onError = (msg: string): void => {
@@ -1201,6 +1200,14 @@ export struct PlayerPage {
     .onBackPressed((): boolean => {
       if (this.showDlPanel) {
         this.showDlPanel = false;   // 单集下载后台继续,面板直接收起
+        return true;
+      }
+      if (this.showDmPanel) {
+        this.closeDmPanel();        // 弹幕面板:搜索态有输入法,返回先收面板(全屏时也先于退出全屏)
+        return true;
+      }
+      if (this.showEpSheet) {
+        this.showEpSheet = false;   // 选集弹层(详情区"更多"/全屏设置行共用)
         return true;
       }
       if (this.isTheater) {
@@ -1511,13 +1518,9 @@ export struct PlayerPage {
               Text('选集').fontSize(12).fontColor('#FFFFFF')
                 .onClick(() => {
                   if (this.lines.length === 0 || this.lines[this.lineIdx] === undefined) { return; }
-                  this.picker = {
-                    title: '选集',
-                    options: this.lines[this.lineIdx].episodes.map((e: Episode): string => e.name),
-                    index: this.epIdx,
-                    bottom: true,
-                    onPick: (idx: number): void => { this.switchTo(this.lineIdx, idx); }
-                  };
+                  // 复用详情区"更多"的选集弹层(3 列网格 + 21 集分页),打开时停在当前集所在页
+                  this.epTabIdx = Math.floor(this.epIdx / 21);
+                  this.showEpSheet = true;
                 })
             }
             .width('100%')
@@ -1807,86 +1810,93 @@ export struct PlayerPage {
     return ` ${it.progress}%`;
   }
 
-  // 弹幕面板:开关/时间偏移/手动搜索选库(自动匹配失败时的补救)。三阶段:main/search/pages
+  // 弹幕面板(白底底部弹层,与选集/下载弹层同款):开关/时间偏移/手动搜索选库(自动匹配失败时的补救)。
+  // 三阶段:main/search/pages
   @Builder
   dmPanel() {
-    Stack() {
+    Column() {
+      // 上方遮罩:点空白关闭
       Column()
-        .width('100%').height('100%')
-        .onClick(() => {
-          this.showDmPanel = false;
-          this.dmStage = 'main';
-        })
+        .width('100%').layoutWeight(1)
+        .onClick(() => { this.closeDmPanel(); })
+        .transition(TransitionEffect.OPACITY.animation({ duration: 200 }))
       Column({ space: 10 }) {
-        Row() {
-          Text('弹幕').fontSize(16).fontWeight(FontWeight.Bold).fontColor('#FFFFFF')
-          Blank()
-          Text('✕').fontSize(16).fontColor('#99FFFFFF')
-            .padding({ left: 10, right: 2, top: 4, bottom: 4 })
-            .onClick(() => {
-              this.showDmPanel = false;
-              this.dmStage = 'main';
-            })
-        }.width('100%')
         if (this.dmStage === 'main') {
           Row() {
-            Text('弹幕显示').fontSize(14).fontColor('#FFFFFF').layoutWeight(1)
-            Text(this.dmOn ? '开' : '关').fontSize(14).fontColor(this.dmOn ? '#4D9EFF' : '#99FFFFFF')
+            Text('弹幕').fontSize(16).fontWeight(FontWeight.Bold).fontColor('#000000')
+            Blank()
+          }.width('100%')
+          Row() {
+            Text('弹幕显示').fontSize(14).fontColor('#000000').layoutWeight(1)
+            Text(this.dmOn ? '开' : '关').fontSize(14).fontColor(this.dmOn ? '#007DFF' : '#999999')
               .padding({ left: 12, right: 12 })
           }
           .width('100%').padding({ top: 8, bottom: 8 })
           .onClick(() => {
             this.dmOn = !this.dmOn;
             if (!this.dmOn) { this.clearDanmaku(); }
+            // 与全屏左侧图标是同一状态:这里切换同样持久化
+            this.settings.danmakuOn = this.dmOn;
+            this.settings.save();
           })
           Row() {
-            Text('时间偏移').fontSize(14).fontColor('#FFFFFF').layoutWeight(1)
-            Text('−5s').fontSize(14).fontColor('#FFFFFF').padding({ left: 10, right: 10 })
+            Text('时间偏移').fontSize(14).fontColor('#000000').layoutWeight(1)
+            Text('−5s').fontSize(14).fontColor('#000000').padding({ left: 10, right: 10 })
               .onClick(() => { this.dmOffset -= 5; })
-            Text(`${this.dmOffset}s`).fontSize(13).fontColor('#4D9EFF').width(56).textAlign(TextAlign.Center)
-            Text('＋5s').fontSize(14).fontColor('#FFFFFF').padding({ left: 10, right: 10 })
+            Text(`${this.dmOffset}s`).fontSize(13).fontColor('#007DFF').width(56).textAlign(TextAlign.Center)
+            Text('＋5s').fontSize(14).fontColor('#000000').padding({ left: 10, right: 10 })
               .onClick(() => { this.dmOffset += 5; })
           }.width('100%').padding({ top: 6, bottom: 6 })
           Row() {
-            Text('重新匹配当前集').fontSize(14).fontColor('#FFFFFF').layoutWeight(1)
-            Text('›').fontSize(16).fontColor('#99FFFFFF')
+            Text('重新匹配当前集').fontSize(14).fontColor('#000000').layoutWeight(1)
+            Text('›').fontSize(16).fontColor('#999999')
           }
           .width('100%').padding({ top: 10, bottom: 10 })
           .onClick(() => { this.loadDanmaku(); })
           Row() {
-            Text('搜索弹幕库').fontSize(14).fontColor('#FFFFFF').layoutWeight(1)
-            Text('›').fontSize(16).fontColor('#99FFFFFF')
+            Text('搜索弹幕库').fontSize(14).fontColor('#000000').layoutWeight(1)
+            Text('›').fontSize(16).fontColor('#999999')
           }
           .width('100%').padding({ top: 10, bottom: 10 })
           .onClick(() => { this.dmStage = 'search'; })
         } else if (this.dmStage === 'search') {
+          Row() {
+            Text('搜索弹幕库').fontSize(16).fontWeight(FontWeight.Bold).fontColor('#000000').layoutWeight(1)
+            Text('‹ 返回').fontSize(13).fontColor('#007DFF')
+              .padding({ left: 10, top: 2, bottom: 2 })
+              .onClick(() => { this.dmStage = 'main'; })
+          }.width('100%')
           Row({ space: 8 }) {
             TextInput({ text: this.dmKeyword!!, placeholder: '按片名/剧名搜索' })
               .fontSize(13).layoutWeight(1).height(40)
               .onChange((v: string) => { this.dmKeyword = v; })
               .enterKeyType(EnterKeyType.Search)
               .onSubmit(() => { this.dmPanelSearch(); })
-            Button('搜索').height(40).fontSize(13)
-              .backgroundColor('#007DFF').fontColor('#FFFFFF')
+            // 搜索按钮:白底黑框黑字(与下载/选集弹层的集片同款)
+            Text('搜索').fontSize(13).fontColor('#000000').height(40)
+              .padding({ left: 16, right: 16 })
+              .backgroundColor('#FFFFFF')
+              .border({ width: 1, color: '#000000' })
+              .borderRadius(20)
               .onClick(() => { this.dmPanelSearch(); })
           }.width('100%')
           List({ space: 6 }) {
             if (this.dmSearching) {
               ListItem() {
-                Row() { LoadingProgress().width(24).height(24).color('#FFFFFF') }
+                Row() { LoadingProgress().width(24).height(24).color('#007DFF') }
                   .width('100%').justifyContent(FlexAlign.Center).padding(10)
               }
             }
             ForEach(this.dmVideos, (v: BiliSearchItem) => {
               ListItem() {
                 Row() {
-                  Text(v.title).fontSize(13).fontColor('#FFFFFF')
+                  Text(v.title).fontSize(13).fontColor('#000000')
                     .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-                  Text(`${v.play}`).fontSize(11).fontColor('#99FFFFFF')
+                  Text(`${v.play}`).fontSize(11).fontColor('#999999')
                 }.width('100%')
               }
               .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-              .borderRadius(8).backgroundColor('#22FFFFFF')
+              .borderRadius(8).backgroundColor('#F2F3F5')
               .onClick(() => {
                 this.dmSelVideo = v.bvid;
                 biliPagelist(v.bvid).then((pages: BiliPage[]): void => {
@@ -1899,25 +1909,25 @@ export struct PlayerPage {
           .layoutWeight(1).scrollBar(BarState.Off).width('100%')
         } else if (this.dmStage === 'pages') {
           Row() {
-            Text('选择分P(集)').fontSize(14).fontColor('#FFFFFF').layoutWeight(1)
-            Text('‹ 返回').fontSize(13).fontColor('#4D9EFF')
+            Text('选择分P(集)').fontSize(16).fontWeight(FontWeight.Bold).fontColor('#000000').layoutWeight(1)
+            Text('‹ 返回').fontSize(13).fontColor('#007DFF')
+              .padding({ left: 10, top: 2, bottom: 2 })
               .onClick(() => { this.dmStage = 'search'; })
-          }.width('100%').padding({ bottom: 4 })
+          }.width('100%')
           List({ space: 6 }) {
             ForEach(this.dmPages, (p: BiliPage) => {
               ListItem() {
                 Row() {
-                  Text(p.part === '' ? `P${p.cid}` : p.part).fontSize(13).fontColor('#FFFFFF')
+                  Text(p.part === '' ? `P${p.cid}` : p.part).fontSize(13).fontColor('#000000')
                     .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
                 }.width('100%')
               }
               .padding({ left: 12, right: 12, top: 8, bottom: 8 })
-              .borderRadius(8).backgroundColor('#22FFFFFF')
+              .borderRadius(8).backgroundColor('#F2F3F5')
               .onClick(() => {
                 biliDanmuByCid(p.cid).then((items: DanmuItem[]): void => {
                   this.setDanmus(items);
-                  this.dmStage = 'main';
-                  this.showDmPanel = false;
+                  this.closeDmPanel();
                   this.getUIContext().getPromptAction().showToast({
                     message: items.length > 0 ? `已加载弹幕 ${items.length} 条` : '该分P无弹幕'
                   });
@@ -1928,15 +1938,23 @@ export struct PlayerPage {
           .layoutWeight(1).scrollBar(BarState.Off).width('100%')
         }
       }
-      .width('70%')
-      .constraintSize({ maxWidth: 400 })
-      .height(240)
-      .backgroundColor('#D9262629')
-      .borderRadius(14)
-      .padding(12)
+      .width('100%').height('46%')
+      .constraintSize({ minHeight: 256 })
+      .padding({ left: 12, right: 12, top: 14, bottom: 28 })
+      .backgroundColor('#FFFFFF')
+      .borderRadius({ topLeft: 14, topRight: 14 })
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+      // 底部滑入/滑出
+      .transition(TransitionEffect.translate({ y: '100%' }).animation({ duration: 220, curve: Curve.EaseOut }))
       .onClick(() => { })
     }
     .width('100%').height('100%')
+  }
+
+  // 收起弹幕面板并回到主阶段(下次打开从头开始)
+  private closeDmPanel(): void {
+    this.showDmPanel = false;
+    this.dmStage = 'main';
   }
 
   // 批量下载选集面板(底部弹层):线路切换 + 全选/清空 + 集多选(带下载状态) + 下载按钮
