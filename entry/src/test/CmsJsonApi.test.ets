@@ -60,5 +60,47 @@ export default function cmsJsonApiTest() {
       expect(CmsJsonApi.resolvePlayUrl(SITE, '/play/1.html')).assertEqual('http://demo/play/1.html');
       expect(CmsJsonApi.resolvePlayUrl(SITE, 'http://x/y.m3u8')).assertEqual('http://x/y.m3u8');
     });
+    it('api_query_merged_not_duplicated', 0, async () => {
+      // api 自带 ?ac=list（配置常见写法）：不能拼出 ?ac=list?ac=detail（服务端会把 ac 当非法值）；
+      // ac 以本次请求为准，api 的其余参数（at=json）保留
+      const site: SiteConfig = {
+        key: 'cms2', name: '带query的CMS站', type: 1, api: 'http://demo/api.php/provide/vod/?ac=list&at=json',
+        searchable: 1, quickSearch: 1, filterable: 0, timeout: 10000, playerType: 0,
+        jar: '', ext: '', header: {}
+      };
+      const seen: string[] = [];
+      const fetchRec: FetchText = (url: string): Promise<string> => {
+        seen.push(url);
+        return Promise.resolve(url.indexOf('ac=detail&ids=11') >= 0
+          ? FIXTURE['http://demo/api.php?ac=detail&ids=11'] : '{"list":[]}');
+      };
+      const api2 = new CmsJsonApi(site, fetchRec);
+      await api2.getHomeContent();
+      const d = await api2.detailContent(['11']);
+      expect(seen.length).assertEqual(3);
+      expect(seen[0]).assertEqual('http://demo/api.php/provide/vod/?ac=list&at=json');
+      expect(seen[1]).assertEqual('http://demo/api.php/provide/vod/?ac=videolist&pg=1&at=json');
+      expect(seen[2]).assertEqual('http://demo/api.php/provide/vod/?ac=detail&ids=11&at=json');
+      expect(d.lines.length).assertEqual(2);   // 详情拿到的是同一部片的播放列表
+    });
+    it('strip_url_suffix', 0, () => {
+      expect(CmsJsonApi.stripUrlSuffix('https://u.demo.com/share/abc$ukyun')).assertEqual('https://u.demo.com/share/abc');
+      expect(CmsJsonApi.stripUrlSuffix('https://u.demo.com/share/abc')).assertEqual('https://u.demo.com/share/abc');
+      // query 里的 $ 是参数内容，不动
+      expect(CmsJsonApi.stripUrlSuffix('https://v.demo.com/a/index.m3u8?sign=a$b'))
+        .assertEqual('https://v.demo.com/a/index.m3u8?sign=a$b');
+    });
+    it('detail_big_int_id_kept_as_string', 0, async () => {
+      // 雪花 id 超出安全整数：条目 id 须原样保真，否则详情请求查不到数据
+      const fetchBig: FetchText = (url: string): Promise<string> => {
+        const body: string = url.indexOf('ac=videolist') >= 0
+          ? '{"list":[{"vod_id":641202725693948348,"vod_name":"片丙","vod_pic":"","vod_remarks":""}]}'
+          : '{"class":[],"list":[]}';
+        return Promise.resolve(body);
+      };
+      const page = await new CmsJsonApi(SITE, fetchBig).categoryContent('1', 1);
+      expect(page.items.length).assertEqual(1);
+      expect(page.items[0].vodId).assertEqual('641202725693948348');
+    });
   });
 }

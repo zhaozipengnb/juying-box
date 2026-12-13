@@ -14,24 +14,30 @@
 import { SiteConfig } from '../model/AggModels';
 import { HomeContent, PageResult, MovieDetail, Movie, Category, Episode, PlayLine } from '../model/VideoModels';
 import { FetchText, SiteDriver } from './SiteDriver';
+import { extractMediaUrl } from './PlayUrlResolver';
 
 const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 13; M2102K1C) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 const PC_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
 // 列表/字段选择器的候选（按常见模板族排序，现场验证取首个命中）
+// '@a:module-poster-item' = mxone 海报墙（条目是 <a href title class="module-poster-item …">）：
+// href/title 写在 class 前面，从 class 起切会把它们切在外面，须整段 <a>…</a> 取（见 anchorSlices）
 const LIST_CANDIDATES: string[] = [
-  'stui-vodlist__box&&</a', 'module-item-pic&&</div', 'hl-lazy&&</a', 'video-item&&</a',
-  'card-img-bili&&</a', 'public-list-box&&</a', 'myui-vodlist__box&&</a', 'list-img&&</a',
+  'stui-vodlist__box&&</a', '@a:module-poster-item', 'module-item-pic&&</div', 'hl-lazy&&</a', 'video-item&&</a',
+  'card-img-bili&&</a>', 'public-list-box&&</a', 'myui-vodlist__box&&</a', 'list-img&&</a',
   'href="/voddetail/&&</a'
 ];
 const TITLE_CANDIDATES: string[] = ['title="&&"', 'alt="&&"'];
 const PIC_CANDIDATES: string[] = ['data-original="&&"', 'data-src="&&"', 'data-url="&&"', 'src="&&"'];
 const LINK_CANDIDATES: string[] = ['href="&&"'];
-const LINE_CANDIDATES: string[] = ['hl-tabs-btn&&a>', '<h3&&</h3', 'data-dropdown-value="&&</div', '<img src=&&/h3>'];
-const LINENAME_CANDIDATES: string[] = ['>&&<', '&nbsp;&&</', '<span>&&</span>'];
+// 线路数组候选：特异性标记排前面，泛化的 <h3 排最后（页面上第一个 <h3 多是「剧情简介」，会张冠李戴）
+const LINE_CANDIDATES: string[] = ['hl-tabs-btn&&a>', 'data-dropdown-value="&&</div', '<img src=&&/h3>',
+  'data-target="#ewave-playlist-&&<em', 'class="item-name&&</h5', '<h3&&</h3'];
+const LINENAME_CANDIDATES: string[] = ['>&&<', '&nbsp;&&</', '<span>&&</span>', '</b>&&<b'];
 const PLAYARR_CANDIDATES: string[] = [
-  'stui-content__playlist&&</ul', 'myui-content__list&&</ul', 'hl-plays-list">&&<div',
-  'sort-item&&</div', 'anthology-list-play&&</div'
+  'module-play-list-content&&</div', 'stui-content__playlist&&</ul', 'myui-content__list&&</ul',
+  'hl-plays-list">&&<div', 'sort-item&&</div', 'anthology-list-play&&</div',
+  'ewave-playlist-content&&</ul', 'class="episodes-list&&</ul'
 ];
 const EP_CANDIDATES: string[] = ['<a&&/a>', '<a&&a>'];
 const EPTITLE_CANDIDATES: string[] = ['>&&</a', '>&&<'];
@@ -90,6 +96,24 @@ function absUrl(base: string, u: string): string {
     return (m === null ? '' : m[0]) + t;
   }
   return base.substring(0, base.lastIndexOf('/') + 1) + t;
+}
+
+// 候选特例 '@a:类名'：class 含该类名的 <a> 标签整段（<a …>…</a>）各算一个条目切片。
+// 类名须作为完整 class 片段出现（前后是空格/引号），避免 module-poster-item 误中 module-poster-items
+function anchorSlices(html: string, cls: string): string[] {
+  const out: string[] = [];
+  if (!/^[A-Za-z0-9_-]+$/.test(cls)) { return out; }
+  // 开标签内 class 片段：<a … class="x 类名 y" …>；类名前后须是空格或引号
+  const tag = new RegExp("<a\\s[^>]*?[\\s\"']" + cls + "(?=[\\s\"'])[^>]*>", 'g');
+  let m = tag.exec(html);
+  while (m !== null && out.length < 500) {
+    const close = html.indexOf('</a', m.index + m[0].length);
+    if (close < 0) { break; }
+    out.push(html.substring(m.index, close + 3));
+    if (tag.lastIndex <= m.index) { tag.lastIndex = m.index + 1; }   // 零长命中防御
+    m = tag.exec(html);
+  }
+  return out;
 }
 
 function isDirectMedia(u: string): boolean {
@@ -211,18 +235,19 @@ export class XbpqDriver implements SiteDriver {
     return this.fetchText(url, this.headers);
   }
 
-  private toItem(seg: string, base: string): Movie {
-    const titleRule = this.fieldRule('标题', seg, TITLE_CANDIDATES);
-    const picRule = this.fieldRule('图片', seg, PIC_CANDIDATES);
-    const linkRule = this.fieldRule('链接', seg, LINK_CANDIDATES);
+  private toItem(seg: string, base: string, search: boolean): Movie {
+    const titleRule = this.fieldRule(search ? '搜索标题' : '标题', seg, TITLE_CANDIDATES);
+    const picRule = this.fieldRule(search ? '搜索图片' : '图片', seg, PIC_CANDIDATES);
+    const linkRule = this.fieldRule(search ? '搜索链接' : '链接', seg, LINK_CANDIDATES);
     const link = linkRule === '' ? '' : cutBetween(seg, linkRule);
-    return {
+    const m: Movie = {
       vodId: absUrl(base, link),
       name: clean(titleRule === '' ? '' : cutBetween(seg, titleRule)),
       pic: absUrl(base, picRule === '' ? '' : cutBetween(seg, picRule)),
-      remark: clean(cutBetween(seg, this.rule['副标题'] ?? '')),
+      remark: clean(cutBetween(seg, this.rule[search ? '搜索副标题' : '副标题'] ?? '')),
       typeName: ''
     };
+    return m.vodId !== '' && m.name !== '' ? m : { vodId: '', name: '', pic: '', remark: '', typeName: '' };
   }
 
   private pageOf(items: Movie[], pg: number): PageResult {
@@ -230,19 +255,44 @@ export class XbpqDriver implements SiteDriver {
     return { page: pg, pageCount: items.length > 0 ? pg + 1 : pg, items: items };
   }
 
+  // 候选数组规则池：配置规则优先，其后是内置模板族候选（去重）
+  private rulePool(key: string, alts: string[]): string[] {
+    const pool: string[] = [];
+    const configured = this.rule[key];
+    if (configured !== undefined && configured !== '') { pool.push(configured); }
+    for (const a of alts) { if (pool.indexOf(a) < 0) { pool.push(a); } }
+    return pool;
+  }
+
+  // 按数组规则出条目：配置规则切得出切片却出不了条目（href/title 在切片外）时继续试候选，
+  // 首个出条目的规则回填缓存。全部落空返回 []。
+  // search=true 仅用于搜索：配置规则"有切片没条目"多是无结果页，继续落候选会把侧栏热门列表
+  // 当成搜索结果，故到此为止
+  private itemsByArray(html: string, key: string, alts: string[], base: string, search: boolean): Movie[] {
+    const configured = this.rule[key];
+    const pool = this.rulePool(key, alts);
+    for (let i = 0; i < pool.length; i++) {
+      const arr = pool[i];
+      const segs = arr.startsWith('@a:') ? anchorSlices(html, arr.substring(3)) : cutSlices(html, arr);
+      if (segs.length === 0) { continue; }
+      const items: Movie[] = [];
+      for (const seg of segs) {
+        const m = this.toItem(seg, base, search);
+        if (m.vodId !== '') { items.push(m); }
+      }
+      if (items.length > 0) { this.rule[key] = arr; return items; }
+      if (search && arr === configured) { return []; }
+    }
+    return [];
+  }
+
   private async listFromListUrl(url: string, pg: number): Promise<PageResult> {
     const html = await this.getPage(url);
     // 数组候选：内置模板族 + 本站搜索数组(同站列表/搜索结构通常一致)
     const searchArr = this.rule['搜索数组'];
     const alts: string[] = searchArr === undefined ? LIST_CANDIDATES : [searchArr].concat(LIST_CANDIDATES);
-    const arrRule = this.arrRule('数组', html, alts);
-    if (arrRule === '') { throw new Error('未找到可用的列表结构'); }
-    const items: Movie[] = [];
-    for (const seg of cutSlices(html, arrRule)) {
-      const m = this.toItem(seg, url);
-      if (m.vodId !== '' && m.name !== '') { items.push(m); }
-    }
-    if (items.length === 0) { throw new Error('列表解析为空'); }
+    const items = this.itemsByArray(html, '数组', alts, url, false);
+    if (items.length === 0) { throw new Error('未找到可用的列表结构'); }
     return this.pageOf(items, pg);
   }
 
@@ -285,23 +335,7 @@ export class XbpqDriver implements SiteDriver {
 
   private async searchOnce(url: string): Promise<PageResult> {
     const html = await this.getPage(url);
-    const arrRule = this.arrRule('搜索数组', html, LIST_CANDIDATES);
-    if (arrRule === '') { throw new Error('搜索解析为空'); }
-    const items: Movie[] = [];
-    for (const seg of cutSlices(html, arrRule)) {
-      const titleRule = this.fieldRule('搜索标题', seg, TITLE_CANDIDATES);
-      const linkRule = this.fieldRule('搜索链接', seg, LINK_CANDIDATES);
-      const picRule = this.fieldRule('搜索图片', seg, PIC_CANDIDATES);
-      const link = linkRule === '' ? '' : cutBetween(seg, linkRule);
-      const m: Movie = {
-        vodId: absUrl(url, link),
-        name: clean(titleRule === '' ? '' : cutBetween(seg, titleRule)),
-        pic: absUrl(url, picRule === '' ? '' : cutBetween(seg, picRule)),
-        remark: clean(cutBetween(seg, this.rule['搜索副标题'] ?? '')),
-        typeName: ''
-      };
-      if (m.vodId !== '' && m.name !== '') { items.push(m); }
-    }
+    const items = this.itemsByArray(html, '搜索数组', LIST_CANDIDATES, url, true);
     if (items.length === 0) { throw new Error('搜索结果为空'); }
     return this.pageOf(items, 1);
   }
@@ -327,13 +361,16 @@ export class XbpqDriver implements SiteDriver {
     const playArrRule = this.arrRule('播放数组', html, playAlts);
     if (playArrRule === '') { throw new Error('详情未解析到播放列表'); }
     const lineSegs = lineArrRule === '' ? [] : cutSlices(html, lineArrRule);
-    const lineNameRule = this.rule['线路标题'];
+    const playSegs = cutSlices(html, playArrRule);
+    // 线路名规则缺失时按模板候选现场验证（此前缺规则的站线路名一律是「线路N」）
+    const lineNameRule = this.fieldRule('线路标题', lineSegs.length > 0 ? lineSegs[0] : '', LINENAME_CANDIDATES);
+    // 线路块数与播放块数对不上时名称必然错位（如页面首个 <h3> 是「剧情简介」），宁可用通用名
+    const named = this.rule['线路标题'] !== undefined || lineSegs.length === playSegs.length;
     const lineNames: string[] = [];
-    for (let i = 0; i < lineSegs.length; i++) {
-      const n = lineNameRule === undefined ? '' : clean(cutBetween(lineSegs[i], lineNameRule));
+    for (let i = 0; i < (named ? lineSegs.length : 0); i++) {
+      const n = lineNameRule === '' ? '' : clean(cutBetween(lineSegs[i], lineNameRule));
       lineNames.push(n === '' ? '线路' + (i + 1) : n);
     }
-    const playSegs = cutSlices(html, playArrRule);
     const epRule = this.fieldRule('播放列表', playSegs[0], EP_CANDIDATES);
     const epTitleRule = this.fieldRule('播放标题', playSegs[0], EPTITLE_CANDIDATES);
     const epLinkRule = this.fieldRule('播放链接', playSegs[0], EPLINK_CANDIDATES);
@@ -363,7 +400,9 @@ export class XbpqDriver implements SiteDriver {
         const job = (async (): Promise<void> => {
           try {
             const page = await this.getPage(ep.url);
-            const real = extractPlayerUrl(page);
+            // 先按 player_aaaa 花括号配平取(MacCMS stui 约定);不成再用通用播放页抽取
+            // (player_data/变量赋值/video 标签/内嵌 iframe 等形态,与起播期 resolvePlayUrl 同一套)
+            const real = extractPlayerUrl(page) || extractMediaUrl(page, ep.url);
             if (real !== '') {
               ep.url = real;
               ep.parse = '0';

@@ -77,3 +77,54 @@ export function b64decode(s: string): Uint8Array {
   }
   return new Uint8Array(out);
 }
+
+// 安全整数上限的位数（2^53 ≈ 9.007e15，16 位起可能丢精度）
+const BIG_ID_DIGITS = 16;
+
+// JSON 解析（保住超大整数 id）：部分 CMS 用雪花 id（如 641202725693948348），超出 JS 安全整数，
+// JSON.parse 会把它读成丢精度的浮点数，拼进详情请求后查不到数据（表现为"详情为空"）。
+// 解析前做一次字符串扫描：把字符串外连续 16 位以上的整数字面量加引号转成字符串，其余原样交给 JSON.parse。
+export function parseJsonKeepBigIds(text: string): Record<string, Object> {
+  const n = text.length;
+  const parts: string[] = [];
+  let segStart = 0;   // 当前未复制的片段起点（只在改写处切段，避免逐字符拼接）
+  let inStr = false;
+  let i = 0;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    if (inStr) {
+      if (c === 92) { i += 2; continue; }   // 反斜杠转义对整体跳过（\" 不能当串结束）
+      if (c === 34) { inStr = false; }
+      i++;
+      continue;
+    }
+    if (c === 34) { inStr = true; i++; continue; }
+    // 字符串外的数字只可能是字面量；负号仅作数字的一部分处理
+    if ((c >= 48 && c <= 57) || c === 45) {
+      let j = i;
+      if (text.charCodeAt(j) === 45) { j++; }
+      let digits = 0;
+      while (j < n) {
+        const d = text.charCodeAt(j);
+        if (d < 48 || d > 57) { break; }
+        digits++;
+        j++;
+      }
+      // 其后紧跟 . e E 的是小数/科学计数，保持原样
+      const nx = j < n ? text.charCodeAt(j) : 0;
+      if (digits >= BIG_ID_DIGITS && nx !== 46 && nx !== 101 && nx !== 69) {
+        parts.push(text.substring(segStart, i));
+        parts.push('"');
+        parts.push(text.substring(i, j));
+        parts.push('"');
+        segStart = j;
+      }
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  if (parts.length === 0) { return JSON.parse(text) as Record<string, Object>; }
+  parts.push(text.substring(segStart));
+  return JSON.parse(parts.join('')) as Record<string, Object>;
+}

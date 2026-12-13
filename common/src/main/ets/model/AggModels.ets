@@ -126,13 +126,14 @@ export function parseAggConfig(raw: Record<string, Object>): AggConfig {
     const header: Record<string, string> = {};
     const keys = Object.keys(headerRaw);
     for (const k of keys) { header[k] = toStr(headerRaw[k], ''); }
+    // api/ext 去首尾空白：配置里偶见 " https://…" 这类带前导空格的写法，引擎拼接请求地址时不会自动裁
     sites.push({
-      key: toStr(s['key'], ''), name: toStr(s['name'], ''),
-      type: toInt(s['type'], 0), api: toStr(s['api'], ''),
+      key: toStr(s['key'], '').trim(), name: toStr(s['name'], '').trim(),
+      type: toInt(s['type'], 0), api: toStr(s['api'], '').trim(),
       searchable: toInt(s['searchable'], 1), quickSearch: toInt(s['quickSearch'], 1),
       filterable: toInt(s['filterable'], 0), timeout: toInt(s['timeout'], 10) * 1000,
-      playerType: toInt(s['playerType'], 0), jar: toStr(s['jar'], ''),
-      ext: typeof extObj === 'string' ? extObj as string : JSON.stringify(extObj ?? ''),
+      playerType: toInt(s['playerType'], 0), jar: toStr(s['jar'], '').trim(),
+      ext: (typeof extObj === 'string' ? extObj as string : JSON.stringify(extObj ?? '')).trim(),
       header: header
     });
   }

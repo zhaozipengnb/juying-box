@@ -91,7 +91,8 @@ function parseEpisodes(raw: string): Episode[] {
     if (seg === '') { continue; }
     const dollar = seg.indexOf('$');
     if (dollar > 0) {
-      out.push({ name: seg.substring(0, dollar), url: seg.substring(dollar + 1) });
+      // 地址可带来源后缀（…/share/xyz$ukyun），由 CmsJsonApi.stripUrlSuffix 剥离
+      out.push({ name: seg.substring(0, dollar), url: CmsJsonApi.stripUrlSuffix(seg.substring(dollar + 1)) });
     } else {
       out.push({ name: '第' + (i + 1) + '集', url: seg });
     }

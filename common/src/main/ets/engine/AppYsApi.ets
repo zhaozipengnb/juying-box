@@ -11,6 +11,7 @@ import { SiteConfig } from '../model/AggModels';
 import { HomeContent, PageResult, MovieDetail, Movie, Category, Episode, PlayLine } from '../model/VideoModels';
 import { FetchText, SiteDriver } from './SiteDriver';
 import { toStr, toInt } from '../util/TypeUtil';
+import { parseJsonKeepBigIds } from '../util/Coding';
 import { CmsJsonApi } from './CmsJsonApi';
 
 type JsonField = string | number | boolean | undefined;
@@ -59,7 +60,7 @@ export class AppYsApi implements SiteDriver {
 
   private async getJson(path: string): Promise<Record<string, Object>> {
     const text = await this.fetchText(`${this.base}${path}`, this.site.header);
-    return JSON.parse(text) as Record<string, Object>;
+    return parseJsonKeepBigIds(text);
   }
 
   async getHomeContent(): Promise<HomeContent> {
@@ -111,7 +112,8 @@ export class AppYsApi implements SiteDriver {
         if (seg === '') { continue; }
         const idx = seg.indexOf('$');
         if (idx > 0) {
-          eps.push({ name: seg.substring(0, idx), url: CmsJsonApi.resolvePlayUrl(this.site, seg.substring(idx + 1)) });
+          eps.push({ name: seg.substring(0, idx), url: CmsJsonApi.resolvePlayUrl(this.site,
+            CmsJsonApi.stripUrlSuffix(seg.substring(idx + 1))) });
         } else if (seg.length > 0) {
           eps.push({ name: `第${eps.length + 1}集`, url: CmsJsonApi.resolvePlayUrl(this.site, seg) });
         }

@@ -54,6 +54,14 @@ export default function playUrlResolverTest() {
         .assertEqual('https://v.lzcdn27.com/20261014/19136_d03bb904/index.m3u8?sign=035d2f8decd201ebc01f8c8452926568');
     });
 
+    it('extract_encoded_player_url', 0, () => {
+      // player 配置的 url 整体被 encodeURIComponent 编码（stui 约定）：须解码还原，不能把编码串当地址
+      const page: string = '<script>var player_aaaa={"flag":"lzm3u8","encrypt":"1",' +
+        '"url":"https%3A%2F%2Fcdn.demo.com%2F2026%2Fabc%2Findex.m3u8"}</script>';
+      expect(extractMediaUrl(page, 'https://site.demo.com/play/1-1-1.html'))
+        .assertEqual('https://cdn.demo.com/2026/abc/index.m3u8');
+    });
+
     it('resolve_direct_passthrough', 0, async () => {
       let called: boolean = false;
       const fetchText: FetchText = (url: string): Promise<string> => {
@@ -99,6 +107,16 @@ export default function playUrlResolverTest() {
       const fetchText: FetchText = (): Promise<string> => Promise.reject(new Error('net down'));
       const out: string = await resolvePlayUrl('https://site.demo.com/play/err.html', fetchText);
       expect(out).assertEqual('https://site.demo.com/play/err.html');
+    });
+
+    it('resolve_follows_nested_player_iframe', 0, async () => {
+      // 播放页只嵌了一个播放器 iframe（无 player 配置）：跟进内层页面再取直链
+      const OUTER: string = '<html><body><iframe src="https://player.demo.com/p/9.html" frameborder="0"></iframe></body></html>';
+      const fetchText: FetchText = (url: string): Promise<string> => {
+        return Promise.resolve(url.indexOf('player.demo.com') >= 0 ? MACCMS_PAGE : OUTER);
+      };
+      const out: string = await resolvePlayUrl('https://site.demo.com/play/9-1-1.html', fetchText);
+      expect(out).assertEqual('https://cdn.demo.com/2026/abc/index.m3u8');
     });
   });
 }
