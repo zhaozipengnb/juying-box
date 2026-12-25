@@ -3,6 +3,7 @@
 // resolvePlayUrl 解析成直链，避免同一个视频在「app 播放器」和「内嵌网页播放器」之间摇摆。
 // 解析不出的网页地址不直接报错，先转网页嗅探抓真实流；嗅探也不成才给出错误卡片（重试 / 网页播放 / 返回），由用户决定。
 // 线路轮循：当前线路播放失败时自动切到下一线路同集继续尝试，全部线路失败才报错。
+// 播放页期间屏幕常亮（进页面开、离开关），否则到系统熄屏时间会锁屏黑屏。
 import { Nav, PlayerParam } from '../nav/Nav';
 import { Episode, PlayLine, MovieDetail, SiteConfig, isDirectMedia, resolvePlayUrl, siteEngine, formatDuration } from 'common';
 import { OptionPicker, PickerSpec } from '../components/OptionPicker';
@@ -212,6 +213,18 @@ export struct PlayerPage {
       // 退出播放器恢复暗色窗口底(此前恢复白色:系统标题栏透明,下载/历史页标题区会透出白底)
       await win.setWindowBackgroundColor('#FF000000');
     } catch (e) { }
+  }
+
+  // 播放页期间屏幕常亮:AVPlayer + XComponent 自绘画面不会像系统播放器那样自动保持亮屏,
+  // 不设的话到系统的熄屏时间就锁屏黑屏(开着"注视不息屏"的手机,看一眼别处就灭屏)
+  private async setKeepScreenOn(on: boolean): Promise<void> {
+    try {
+      const ctx = getContext(this) as common.UIAbilityContext;
+      const win = await window.getLastWindow(ctx);
+      await win.setWindowKeepScreenOn(on);
+    } catch (e) {
+      hilog.info(0x0000, 'OKV-Player', 'keepScreenOn %{public}d failed', on ? 1 : 0);
+    }
   }
 
   private async prepare(): Promise<void> {
@@ -1243,6 +1256,7 @@ export struct PlayerPage {
       }
       if (this.ep !== null) { this.prepare(); }
       this.setStatusBarContent('#FFFFFF');
+      this.setKeepScreenOn(true);
     })
     .onWillDisappear(async () => {
       this.saveProgress(true);
@@ -1250,6 +1264,8 @@ export struct PlayerPage {
       // AVPlayer 不随页面销毁自动停止:退出播放页必须显式停掉并释放(否则声音继续)
       this.engine.stop();
       this.engine.release();
+      // 退出播放页恢复系统的自动熄屏
+      this.setKeepScreenOn(false);
       // 退出播放页销毁投屏会话(投播随之结束)
       if (PlayerPage.activeEngine === this.engine) { PlayerPage.activeEngine = null; }
       if (this.avSession !== null) {
