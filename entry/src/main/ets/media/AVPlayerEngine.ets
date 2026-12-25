@@ -32,6 +32,8 @@ export class AVPlayerEngine {
   url: string = '';
   speed: media.PlaybackSpeed = media.PlaybackSpeed.SPEED_FORWARD_1_00_X;
   onTime?: (sec: number) => void;
+  // 精确进度(秒,带小数):弹幕播放头用。onTime 是整秒,拿它当平滑外推的锚点每次回调都会跳回整秒
+  onPosition?: (sec: number) => void;
   onState?: (s: EngineState) => void;
   onVideoSize?: (w: number, h: number) => void;
   onBufferingStart?: () => void;
@@ -112,6 +114,7 @@ export class AVPlayerEngine {
     });
     p.on('timeUpdate', (timeMs: number): void => {
       this.onTime?.(Math.floor(timeMs / 1000));
+      this.onPosition?.(timeMs / 1000);
     });
     p.on('videoSizeChange', (w: number, h: number): void => {
       this.onVideoSize?.(w, h);
@@ -150,8 +153,16 @@ export class AVPlayerEngine {
     this.player?.stop();
   }
 
-  seek(sec: number): void {
-    this.player?.seek(Math.max(0, Math.floor(sec * 1000)));
+  // seek 只在 prepared/playing/paused/completed 下合法——其他状态调了引擎直接报错。实测准备慢的源
+  // 进度回调会比 prepared 先到,这时续播 seek 被拒 → onError → 自动换线路、续播位置丢失。
+  // 返回是否真的发出去了,调用方据此择机重试或放弃
+  seek(sec: number): boolean {
+    if (this.player === null || !(this.state === 'prepared' || this.state === 'playing' || this.state === 'paused')) {
+      hilog.info(0x0000, ETAG, 'seek skipped: state=%{public}s', this.state);
+      return false;
+    }
+    this.player.seek(Math.max(0, Math.floor(sec * 1000)));
+    return true;
   }
 
   // 真倍速(prepared/playing/paused 下合法;idle 只存值,prepared 回调统一应用)

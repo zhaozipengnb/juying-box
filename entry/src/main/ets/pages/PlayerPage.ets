@@ -16,6 +16,7 @@ import { SPEED_OPTIONS } from '../state/AppSettings';
 import { DrpyDriver } from '../spider/DrpyDriver';
 import { webview } from '@kit.ArkWeb';
 import { display, window } from '@kit.ArkUI';
+import { displaySync } from '@kit.ArkGraphics2D';
 import settings from '@ohos.settings';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
@@ -37,6 +38,33 @@ function b64urlEncode(x: string): string {
 
 // 手势亮度跨播放页实例持久（窗口级 setWindowBrightness 无读取接口，只能自记）
 let gBrightness = -1;
+
+// 引擎回报间隔约 100ms。连续这么多次回报"位置没往前走"就判定播放器停住了(起播前、没上报缓冲事件的卡顿)。
+// 取 3(约 300ms):5fps 的低帧率内容逐帧回报位置时,偶尔两次回报落在同一帧内,不会误判
+const DM_STUCK_MAX = 3;
+
+// 弹幕时序诊断:统计一类时间间隔(进度回调/绘制帧)的次数、平均、最短、最长,定时输出一行日志。
+// 弹幕顿挫的病根全在节奏上(回调间隔忽长忽短、帧间隔不稳、播放头与引擎偏差过大),
+// 真机上肉眼说不清,靠这行日志定位
+class DmStat {
+  private n: number = 0;
+  private sum: number = 0;
+  private min: number = 1e9;
+  private max: number = 0;
+  push(v: number): void {
+    this.n++;
+    this.sum += v;
+    if (v < this.min) { this.min = v; }
+    if (v > this.max) { this.max = v; }
+  }
+  // 取走统计并清零(没有样本返回空串)
+  take(): string {
+    if (this.n === 0) { return ''; }
+    const s = `${this.n}次 平均${Math.round(this.sum / this.n)}ms 最短${Math.round(this.min)} 最长${Math.round(this.max)}`;
+    this.n = 0; this.sum = 0; this.min = 1e9; this.max = 0;
+    return s;
+  }
+}
 
 @ComponentV2
 export struct PlayerPage {
@@ -164,12 +192,37 @@ export struct PlayerPage {
   private castUrl: string = '';        // 可投直链(代理包装前的地址);''=当前内容不可投(网页/未解析)
   @Local casting: boolean = false;     // 输出设备处于投屏连接
   @Local castDeviceName: string = '';
-  // 弹幕(弹弹play):数据按时间升序;Canvas 层每帧重绘,滚动位置由 curTime 驱动(暂停即冻结)
+  // 弹幕:数据按时间升序;Canvas 层逐帧重绘。滚动位置由"播放头"驱动——播放头按真实流逝时间逐帧推进,
+  // 只向引擎的精确进度缓步校正(暂停/缓冲冻结),不再拿整秒进度当锚点(那样每次回调都会跳回整秒,来回抽动)
   danmus: DanmuItem[] = [];
   private danmuIdx: number = 0;        // 首条未上屏弹幕指针
-  private danmuTimer: number = -1;     // 重绘循环
-  private danmuLastSec: number = -999; // seek 检测基准
-  private danmuClockAt: number = 0;    // 最近一次引擎进度回调时刻:弹幕平滑外推锚点(回调间隔大,直锚 curTime 一顿一顿)
+  private danmuTimer: number = -1;     // 重绘循环的兜底定时器(-1 = 未挂)
+  private dmSync: displaySync.DisplaySync | null = null;   // 跟随屏幕刷新信号的逐帧回调(null = 未挂)
+  private dmPos: number = 0;           // 引擎最近一次上报的精确进度(秒)
+  private dmPosAt: number = 0;         // 上报时刻(Date.now 毫秒);0 = 本集还没有过进度
+  private dmHead: number = -1;         // 弹幕播放头(秒);-1 = 未初始化
+  private dmHeadAt: number = 0;        // 播放头对应的时刻(毫秒)
+  private dmDrawnKey: string = '';     // 最近一次实际绘制时的状态键:没变(暂停/缓冲)就不重绘
+  private dmSeekTo: number = -1;       // 已发出的 seek 目标(秒);-1 = 无。引擎在 seek 完成前还会回报旧位置
+  private dmSeekAt: number = 0;        // seek 发出时刻(兜底超时用)
+  private dmSettleUntil: number = 0;   // seek 后"收尾期"截止时刻(毫秒);0 = 不在收尾期
+  private dmSettleTarget: number = 0;  // 收尾期对应 seek 目标(秒):引擎报到它、且播放头追平后,收尾期结束
+  private dmSettleHit: boolean = false;   // 引擎是否已报到 seek 目标附近
+  private dmStuck: number = 0;         // 引擎连续回报"位置没变"的次数:达到 DM_STUCK_MAX 即判定播放器停住了
+  private dmSeekFrom: number = 0;      // 发出 seek 那一刻引擎最后报过的位置(秒):用来识别 seek 之后还在报的旧位置
+  private dmEngPos: number = 0;        // 引擎最近一次被采信的回报位置(秒);不受 dmJumpTo 影响
+  private dmLive: boolean = false;     // 上一帧是否处于推进状态(用来识别暂停/缓冲结束后的恢复)
+  private dmSpd: number = 1;           // 上一帧所用的倍速(用来识别倍速变化)
+  private dmLoop: string = '';         // 重绘循环类型(displaySync / timer),只用于诊断日志
+  private dmStatCb: DmStat = new DmStat();    // 进度回调间隔(毫秒)
+  private dmStatFrm: DmStat = new DmStat();   // 绘制帧间隔(毫秒)
+  private dmStatAt: number = 0;              // 统计周期起点(毫秒)
+  private dmStatErrMin: number = 0;          // 本统计周期内"每帧"偏差的最小/最大值(毫秒,带符号:<0 播放头超前)
+  private dmStatErrMax: number = 0;
+  private dmStatFix: number = 0;             // 本统计周期内做了追平修正的帧数
+  private dmStatSnap: number = 0;            // 本统计周期内直接对齐(一步跨过 1 秒)的次数
+  private dmStatCbMin: number = 0;           // 进度回调到达瞬间,新目标与播放头的偏差(毫秒,带符号)最小/最大
+  private dmStatCbMax: number = 0;
   private danmuWCache: Map<number, number> = new Map();   // 文本宽度缓存(按条目下标,measureText 很贵)
   private danmuDrawStart: Map<number, number> = new Map(); // 条目实际绘制起点(含泳道排队延迟,跨帧持久防抖动)
   private danmuLaneOf: Map<number, number> = new Map();    // 条目所属泳道(跨帧持久)
@@ -241,6 +294,11 @@ export struct PlayerPage {
     const ep = this.ep;
     if (ep === null) { return; }
     this.resolving = true;
+    this.dmPosAt = 0;   // 换集/换线路:弹幕播放头等新一路的第一个进度再起步
+    this.dmSeekTo = -1; // 上一集没收尾的 seek 守卫作废,否则新一路的进度会被当成"旧位置"丢弃
+    this.dmSettleUntil = 0;
+    this.dmSettleHit = false;
+    this.dmStuck = DM_STUCK_MAX;   // 新一路还没起播:先不出弹幕,等位置开始往前走
     this.errMsg = '';
     this.sniffClear();
     this.castUrl = '';   // 换集先清可投直链,确认直链后再补
@@ -495,12 +553,42 @@ export struct PlayerPage {
 
   private setDanmus(items: DanmuItem[]): void {
     this.danmus = items;
-    this.danmuIdx = 0;
-    this.danmuLastSec = -999;
+    this.dmResetItems();
     this.danmuWCache.clear();   // 换集后下标对不上,宽度缓存作废
+    this.dmHead = -1;           // 播放头重新起步:等引擎报出"位置在往前走"再走,不在起播前空爬
+    this.dmStuck = DM_STUCK_MAX;
+  }
+
+  // 弹幕指针与泳道占用作废:seek/换集后从头重扫(过期项由绘制循环快速跳过)
+  private dmResetItems(): void {
+    this.danmuIdx = 0;
     this.danmuDrawStart.clear();
     this.danmuLaneOf.clear();
     this.laneFree = [-1e9, -1e9, -1e9, -1e9, -1e9, -1e9];
+  }
+
+  // 自引擎上次上报进度起,按当前倍速外推的流逝时间(秒)
+  private dmElapsed(now: number, spd: number): number {
+    return Math.max(0, (now - this.dmPosAt) / 1000) * spd;
+  }
+
+  // 播放头直接对齐到指定位置,弹幕立刻跟手。引擎进度锚点一并挪过去:之后拖动预览/暂停时 seek,
+  // 外推目标从这个位置算起,不会被引擎还在报的旧进度拽回原处
+  private dmJumpTo(sec: number): void {
+    this.dmHead = sec;
+    this.dmHeadAt = Date.now();
+    this.dmPos = sec;
+    this.dmPosAt = this.dmHeadAt;
+    this.dmResetItems();
+  }
+
+  // seek(用户拖动/点按进度条、断点续播、跳过片头):弹幕立刻跳到目标位置并停在那里,等引擎落到附近再走。
+  // 记下 seek 目标与"此刻引擎在哪",回报里还在报旧位置的统统不采信(见 onPosition)
+  private dmUserSeek(sec: number): void {
+    this.dmJumpTo(sec);
+    this.dmSeekFrom = this.dmEngPos;
+    this.dmSeekTo = sec;
+    this.dmSeekAt = Date.now();
   }
 
   // 面板搜索:关键词 → B站视频列表(失败有 toast,不再静默)
@@ -554,36 +642,105 @@ export struct PlayerPage {
     }
   }
 
-  // 弹幕重绘:播放头 = 引擎最后进度 + 距上次回调经过时间×倍速(平滑外推,缓冲/暂停冻结)。
-  // 泳道分配跨帧持久:每条弹幕首次出现时按哈希泳道顺序挑一条"可入场"泳道,碰撞则延迟到
-  // 泳道空闲、并把实际起点存入 danmuDrawStart——之后逐帧按该起点推进,入场必从右缘开始,
-  // 杜绝"半路闪现"和"冻结-跳帧"两类鬼畜感
-  private drawDanmaku(): void {
-    const ctx = this.danmu2D;
+  // 弹幕重绘(跟随屏幕刷新信号逐帧调用,now = Date.now())。
+  // 播放头 = 上一帧位置 + 真实流逝时间×倍速(暂停/缓冲/拖动进度条时冻结),再向"引擎精确进度"校正:
+  //   偏差在 50ms×倍速 内不动作(回调到达本身的抖动不传到画面上);
+  //   小偏差限速追平——落后时每帧最多比正常步长多走 10%,超前时最多少走一半,看上去只是弹幕略微
+  //   变快/变慢,不会顿一下,更不会往回跳;
+  //   只有一步跨过 1 秒的大跳变(程序 seek)才直接对齐——此时画面本来就在跳。
+  // 所以播放头只会匀速前进或平滑变速,不会忽快忽慢地来回抽动。
+  // 暂停/缓冲结束恢复、倍速变化时以播放头为基准重新外推:旧回调是停住之前/旧倍速时报的,
+  // 拿它算流逝时间会凭空多出一大截。
+  // seek 在途(已发出、引擎还没给出可信回报)播放头停在目标处不动;seek 静默之后的第一条回报是引擎的实际落点,
+  // 跟过去,之后收尾期内(到引擎赶到目标且播放头追平为止,最长 3 秒)以最高 8 倍速跟随——引擎的落点常在目标之前好几秒,
+  // 然后自己往前赶,这段时间若按真实时间外推会超前一截,等落点报回来又得往回跳。
+  // 起播前、没上报缓冲事件的卡顿:引擎回报的位置不往前走,连续 DM_STUCK_MAX 次即冻结播放头,位置重新往前走再恢复。
+  // 泳道分配跨帧持久:每条弹幕首次出现时挑一条"可入场"泳道,碰撞则延迟到泳道空闲、并把实际起点
+  // 存入 danmuDrawStart,之后逐帧按该起点推进,入场必从右缘开始,不半路闪现
+  private drawDanmaku(now: number): void {
     const W = Math.floor(this.areaW * this.density);
     const H = Math.floor(this.areaH * this.density);
     if (W <= 0 || H <= 0) { return; }
-    if (!this.dmOn) { ctx.clearRect(0, 0, W, H); return; }
+    const active = this.dmOn && !this.resolving && this.playUrl !== '' && !this.useWeb
+      && this.danmus.length > 0 && this.dmPosAt > 0;
+    if (!active) {
+      // 不该出弹幕的时段(关闭/换集/解析中/网页播放):清一次就不再每帧重画
+      if (this.dmDrawnKey !== '') { this.clearDanmaku(); this.dmDrawnKey = ''; }
+      return;
+    }
+    const hold = this.uiSeeking;   // 拖动进度条预览中:播放头只跟手,不推进也不校正
+    if (this.dmSeekTo >= 0 && now - this.dmSeekAt >= 3000) {
+      // 3 秒还没有一条可信回报(seek 没生效/流卡死):不再等,按引擎实际位置走
+      this.dmSeekTo = -1;
+      this.dmSettleTarget = this.dmHead;
+      this.dmSettleUntil = now + 3000;
+      this.dmSettleHit = false;
+    }
+    const seeking = this.dmSeekTo >= 0;   // seek 在途:播放头停在目标处,等引擎落到附近再走
+    const live = this.isPlaying && !this.buffering && !hold && !seeking && this.dmStuck < DM_STUCK_MAX;
+    const spd = this.boost > 0 ? this.boost : this.curSpeed;
+    let dt = (now - this.dmHeadAt) / 1000;   // 距上一帧的真实间隔
+    if (this.dmHead < 0) {
+      this.dmHead = this.dmPos + (live ? this.dmElapsed(now, spd) : 0);   // 本集首帧:从引擎进度起步
+      dt = 0;
+    } else if (live && (!this.dmLive || spd !== this.dmSpd)) {
+      // 暂停/缓冲/停住结束恢复播放,或倍速刚变(长按加速/选倍速):以播放头为基准重新外推
+      this.dmPos = this.dmHead;
+      this.dmPosAt = now;
+      dt = 0;
+    }
+    if (!this.isPlaying || hold || seeking || this.buffering) { this.dmStuck = 0; }   // 不在推进的状态下不累计"停住"
+    if (live && this.dmLive && dt > 0) { this.dmStatFrm.push(dt * 1000); }
+    this.dmLive = live;
+    this.dmSpd = spd;
+    const step = Math.max(0, Math.min(0.25, dt)) * spd;   // 本帧按真实流逝时间应前进的距离(卡顿后最多补 0.25 秒)
+    this.dmHeadAt = now;
+    if (live) { this.dmHead += step; }
+    // 引擎进度外推到此刻,与播放头的差:>0 落后引擎,<0 超前
+    const err = this.dmPos + (live ? this.dmElapsed(now, spd) : 0) - this.dmHead;
+    if (live) {
+      const e = err * 1000;
+      this.dmStatErrMin = Math.min(this.dmStatErrMin, e);
+      this.dmStatErrMax = Math.max(this.dmStatErrMax, e);
+    }
+    if (!hold && !seeking && Math.abs(err) > 1) {
+      this.dmHead += err;            // 一步跨过 1 秒:直接对齐(画面本来就在跳)
+      this.dmResetItems();
+      this.dmStatSnap++;
+    } else if (live && Math.abs(err) > 0.05 * spd) {
+      this.dmStatFix++;
+      if (now < this.dmSettleUntil) {
+        // seek 收尾期:引擎从落点往前赶,播放头以最高 8 倍速跟随(超前时最慢停住等它),不做单帧猛跳
+        this.dmHead += Math.max(-step, Math.min(step * 7, err));
+      } else {
+        // 死区随倍速放大:回调到达的抖动会被倍速放大成同样倍数的进度偏差,死区不跟着放大就会无故追平
+        this.dmHead += Math.max(-step * 0.5, Math.min(step * 0.1, err));
+      }
+      if (this.dmSettleUntil > 0 && this.dmSettleHit && Math.abs(err) < 0.05 * spd) {
+        this.dmSettleUntil = 0;   // 引擎到了目标、播放头也追平:收尾期结束,回到常规限速
+      }
+    }
+    // 诊断:每 10 秒一行(hilog 里搜 OKV-DM),排查弹幕顿挫用。
+    // "回调时偏差"= 引擎每次报进度那一刻目标与播放头差多少(持续为负 = 播放头总在超前);"帧偏差"= 逐帧的偏差范围
+    if (this.dmStatAt === 0) {
+      this.dmStatAt = now;
+    } else if (now - this.dmStatAt >= 10000) {
+      hilog.info(0x0000, 'OKV-DM', '[%{public}s] 回调 %{public}s; 帧 %{public}s; 回调时偏差 %{public}d~%{public}dms; ' +
+        '帧偏差 %{public}d~%{public}dms; 修正 %{public}d 帧; 对齐 %{public}d 次',
+        this.dmLoop, this.dmStatCb.take(), this.dmStatFrm.take(),
+        Math.round(this.dmStatCbMin), Math.round(this.dmStatCbMax),
+        Math.round(this.dmStatErrMin), Math.round(this.dmStatErrMax), this.dmStatFix, this.dmStatSnap);
+      this.dmStatCbMin = 0; this.dmStatCbMax = 0; this.dmStatErrMin = 0; this.dmStatErrMax = 0;
+      this.dmStatFix = 0; this.dmStatSnap = 0;
+      this.dmStatAt = now;
+    }
+    const key = this.dmHead.toFixed(3) + '|' + this.dmOffset + '|' + W + 'x' + H;
+    if (key === this.dmDrawnKey) { return; }   // 暂停/缓冲中画面没变:不重绘
+    this.dmDrawnKey = key;
+    const ctx = this.danmu2D;
+    const t = this.dmHead;
     ctx.clearRect(0, 0, W, H);
-    if (this.danmus.length === 0 || this.curTime <= 0 || this.resolving) { return; }
-    const now = Date.now();
-    let t = this.curTime;
-    if (this.isPlaying && !this.buffering) {
-      // 无上限外推:锚点间隔大时依旧连续;缓冲时冻结;锚点彻底丢失 10s 后冻结兜底
-      const gap = Math.min((now - this.danmuClockAt) / 1000, 10);
-      const spd = this.boost > 0 ? this.boost : this.curSpeed;
-      t += gap * spd;
-    } else {
-      this.danmuClockAt = now;   // 暂停/缓冲期间锚点对齐,恢复播放不跳变
-    }
-    // seek/换集:t 跳变超 3s(后退也覆盖) → 指针归零、泳道占用与延迟起点全部作废
-    if (Math.abs(t - this.danmuLastSec) > 3) {
-      this.danmuIdx = 0;
-      this.danmuDrawStart.clear();
-      this.danmuLaneOf.clear();
-      this.laneFree = [-1e9, -1e9, -1e9, -1e9, -1e9, -1e9];
-    }
-    const DUR = 8;   // 每条弹幕滚过全屏的时长(秒)
+    const DUR = 10;  // 每条弹幕滚过全屏的时长(秒);8 秒实测偏快(播放头走准后观感比以前快),放到 10 秒
     // 头部推进:已滚出窗口的历史弹幕直接跳过,同步释放其辅助 Map
     while (this.danmuIdx < this.danmus.length && this.danmus[this.danmuIdx].t + this.dmOffset < t - DUR) {
       this.danmuDrawStart.delete(this.danmuIdx);
@@ -641,7 +798,6 @@ export struct PlayerPage {
       }
     }
     ctx.globalAlpha = 1;
-    this.danmuLastSec = t;
   }
 
   private simpleHash(s: string): number {
@@ -650,9 +806,29 @@ export struct PlayerPage {
     return h;
   }
 
+  // 弹幕重绘循环:优先用 displaySync 跟随屏幕刷新信号(帧间隔稳定,与画面垂直同步);
+  // 创建失败(老系统)才退回定时器。Canvas 每次重建都会调 onReady,已在跑就不重复挂
   private startDanmuLoop(): void {
-    if (this.danmuTimer >= 0) { return; }
-    this.danmuTimer = setInterval((): void => { this.drawDanmaku(); }, 33);
+    if (this.danmuTimer >= 0 || this.dmSync !== null) { return; }
+    try {
+      const ds = displaySync.create();
+      ds.setExpectedFrameRateRange({ expected: 60, min: 30, max: 60 });
+      ds.on('frame', (): void => { this.drawDanmaku(Date.now()); });
+      ds.start();
+      this.dmSync = ds;
+      this.dmLoop = 'displaySync';
+    } catch (e) {
+      this.danmuTimer = setInterval((): void => { this.drawDanmaku(Date.now()); }, 16);
+      this.dmLoop = 'timer';
+    }
+  }
+
+  private stopDanmuLoop(): void {
+    if (this.dmSync !== null) {
+      try { this.dmSync.stop(); } catch (e) { /* 已停止 */ }
+      this.dmSync = null;
+    }
+    if (this.danmuTimer >= 0) { clearInterval(this.danmuTimer); this.danmuTimer = -1; }
   }
 
   // 直播出画看门狗:12s 没到 playing 判定当前频道不可用,自动换台(死频道挂起可能几十秒不报错)
@@ -730,8 +906,10 @@ export struct PlayerPage {
   // 标记后本剧后续集起播自动跳到该位置(无断点时)
   private markSkipIntro(): void {
     if (this.showIntroSec > 0 && this.curTime < this.showIntroSec - 2) {
+      // 引擎还没准备好时 seek 发不出去:什么都不做(别落到下面去"标记片头位置")
+      if (!this.engine.seek(this.showIntroSec)) { return; }
       this.seekPending = true;
-      this.engine.seek(this.showIntroSec);
+      this.dmUserSeek(this.showIntroSec);
       this.curTime = this.showIntroSec;
       this.lastPos = this.showIntroSec;
       this.armCtrlHide();
@@ -810,11 +988,12 @@ export struct PlayerPage {
     this.panSeeking = false;
     this.seekPreview = false;
     const target = Math.max(0, Math.min(this.seekFrom + this.seekDelta, this.dur));
-    this.engine.seek(target);
-    this.curTime = target;
-    this.danmuClockAt = Date.now();
-    this.lastPos = target;
-    this.seekPending = true;   // 丢弃 seek 完成前的旧进度回调，防滑块回跳
+    if (this.engine.seek(target)) {   // 引擎没准备好时 seek 发不出去,界面状态也不动
+      this.curTime = target;
+      this.dmUserSeek(target);
+      this.lastPos = target;
+      this.seekPending = true;   // 丢弃 seek 完成前的旧进度回调，防滑块回跳
+    }
     this.armCtrlHide();
   }
 
@@ -1095,6 +1274,38 @@ export struct PlayerPage {
       this.buffering = false;
     };
     this.engine.onBufferingPercent = (p: number): void => { this.bufPercent = p; };
+    // 精确进度(带小数)只喂给弹幕播放头
+    this.engine.onPosition = (pos: number): void => {
+      const now = Date.now();
+      const prev = this.dmPos;
+      if (this.dmSeekTo >= 0) {
+        // seek 已发出:刚发出 60ms 内的回报、以及之后 600ms 内仍在报 seek 之前位置的回报,都是旧位置,不采信;
+        // 之后的第一条回报就是引擎的实际落点(常在目标之前好几秒,引擎会接着往前赶)
+        const stale = Math.abs(pos - this.dmSeekFrom) < 0.3 && now - this.dmSeekAt < 600;
+        if (stale || now - this.dmSeekAt < 60) { return; }
+        this.dmSettleTarget = this.dmSeekTo;
+        this.dmSeekTo = -1;
+        this.dmJumpTo(pos);
+        // 收尾期:引擎从落点往前赶到目标,这段时间播放头高速跟随(见 drawDanmaku);引擎到了目标即结束
+        this.dmSettleUntil = now + 3000;
+        this.dmSettleHit = false;
+        this.dmStuck = 0;
+      } else if (this.dmSettleUntil > 0 && pos >= this.dmSettleTarget - 0.25) {
+        this.dmSettleHit = true;   // 引擎已赶到 seek 目标:播放头追平后收尾期结束(见 drawDanmaku)
+      }
+      if (this.dmPosAt > 0) { this.dmStatCb.push(now - this.dmPosAt); }
+      if (this.dmHead >= 0 && this.dmLive) {
+        const e = (pos - this.dmHead) * 1000;
+        this.dmStatCbMin = Math.min(this.dmStatCbMin, e);
+        this.dmStatCbMax = Math.max(this.dmStatCbMax, e);
+      }
+      this.dmPos = pos;
+      this.dmPosAt = now;
+      this.dmEngPos = pos;
+      // 位置没往前走 = 播放器停住了:连续达到 DM_STUCK_MAX 次就冻结播放头,
+      // 否则播放头会按真实时间一直往前爬,等播放器真走起来已经超前一截,又得往回跳
+      if (pos > prev + 0.005) { this.dmStuck = 0; } else { this.dmStuck++; }
+    };
     // AVPlayer 回调:进度/状态/错误;倍速与循环由设置驱动
     this.engine.speed = speedEnum(this.settings.playSpeed);
     this.engine.onTime = (sec: number): void => {
@@ -1102,18 +1313,21 @@ export struct PlayerPage {
       if (this.uiSeeking) { return; }
       if (this.seekPending) { this.seekPending = false; return; }
       // 断点续播:首个进度回调先 seek 到断点——必须先于 saveProgress,
-      // 否则首帧位置(≈0)会覆盖历史记录,重开时永远从头播(实测踩坑)
+      // 否则首帧位置(≈0)会覆盖历史记录,重开时永远从头播(实测踩坑)。
+      // 准备慢的源,进度回调会比 prepared 先到,这时 seek 发不出去:等下一条进度回调再试(期间同样不落盘)
       if (!this.seekedResume && this.pendingResume > 0) {
+        if (!this.engine.seek(this.pendingResume)) { return; }
         this.seekedResume = true;
-        this.engine.seek(this.pendingResume);
+        this.dmUserSeek(this.pendingResume);
         return;
       }
       // 自动跳过片头("跳头"时长>0):无断点续播时开播直接跳过片头;有断点尊重用户进度。
       // 片长>片头时长的 3 倍才跳(短片没有片头;也保证跳完不会落进片尾窗口被立刻切下一集)
       if (!this.seekedResume && this.pendingResume <= 0 && this.showIntroSec > 0
         && this.dur > this.showIntroSec * 3 && this.siteKey !== 'live') {
+        if (!this.engine.seek(this.showIntroSec)) { return; }
         this.seekedResume = true;   // 复用一次性标记:每集只跳一次,手动回跳片头不会重跳
-        this.engine.seek(this.showIntroSec);
+        this.dmUserSeek(this.showIntroSec);
         this.getUIContext().getPromptAction().showToast({ message: '已自动跳过片头' });
         return;
       }
@@ -1132,7 +1346,6 @@ export struct PlayerPage {
         return;
       }
       this.curTime = sec;
-      this.danmuClockAt = Date.now();   // 弹幕平滑外推锚点
       this.lastPos = sec;
       this.saveProgress(false);
     };
@@ -1295,7 +1508,7 @@ export struct PlayerPage {
       if (this.ctrlTimer >= 0) { clearTimeout(this.ctrlTimer); this.ctrlTimer = -1; }
       if (this.liveWatchdog >= 0) { clearTimeout(this.liveWatchdog); this.liveWatchdog = -1; }
       if (this.bufTimer >= 0) { clearTimeout(this.bufTimer); this.bufTimer = -1; }
-      if (this.danmuTimer >= 0) { clearInterval(this.danmuTimer); this.danmuTimer = -1; }
+      this.stopDanmuLoop();
       if (this.brightTimer >= 0) { clearInterval(this.brightTimer); this.brightTimer = -1; }
       if (this.volHoldTimer >= 0) { clearInterval(this.volHoldTimer); this.volHoldTimer = -1; }
       this.showCtrl = false;
@@ -1472,12 +1685,14 @@ export struct PlayerPage {
                   this.seekPending = false;
                 }
                 this.curTime = value;
-                this.danmuClockAt = Date.now();   // 拖动预览时弹幕跟手
+                this.dmJumpTo(value);   // 拖动预览时弹幕跟手
                 if (mode === SliderChangeMode.End) {
                   this.uiSeeking = false;
-                  this.seekPending = true;
-                  this.engine.seek(value);
-                  this.lastPos = value;
+                  if (this.engine.seek(value)) {   // 引擎没准备好时 seek 发不出去,进度条照旧跟着引擎走
+                    this.seekPending = true;
+                    this.dmUserSeek(value);
+                    this.lastPos = value;
+                  }
                   this.armCtrlHide();
                 }
               })
