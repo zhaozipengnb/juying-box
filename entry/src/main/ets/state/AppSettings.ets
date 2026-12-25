@@ -6,7 +6,34 @@ import { KVStore } from './ConfigStore';
 
 export type PicSize = 'small' | 'normal' | 'large';
 export type WallpaperKind = 'default' | 'dark' | 'blue' | 'green';
-export type VideoFit = 'contain' | 'cover' | 'fill';
+// 播放画面比例(取值即持久化键,勿改):contain=原始(保持视频自身比例,放不满的地方留黑边);
+// 16:9、4:3=画面框按该比例在播放区里尽量大地居中摆放,视频拉伸填满画面框(与常见播放器一致,
+// 4:3 老片选 16:9 会横向拉宽铺掉两侧黑边);fill=填充(不管比例,拉伸铺满整个播放区);
+// cover=裁剪(保持比例放大到铺满,超出部分裁掉)
+export type VideoFit = 'contain' | 'cover' | 'fill' | '16:9' | '4:3';
+export interface VideoFitOption {
+  value: VideoFit;
+  label: string;
+}
+// 选项顺序即选择面板里的显示顺序
+export const VIDEO_FIT_OPTIONS: VideoFitOption[] = [
+  { value: 'contain', label: '原始' },
+  { value: '16:9', label: '16:9' },
+  { value: '4:3', label: '4:3' },
+  { value: 'fill', label: '填充' },
+  { value: 'cover', label: '裁剪' }
+];
+
+export function videoFitLabel(fit: VideoFit): string {
+  for (const o of VIDEO_FIT_OPTIONS) {
+    if (o.value === fit) { return o.label; }
+  }
+  return VIDEO_FIT_OPTIONS[0].label;
+}
+
+export function videoFitIndex(fit: VideoFit): number {
+  return VIDEO_FIT_OPTIONS.findIndex((o: VideoFitOption): boolean => o.value === fit);
+}
 
 const KEY_SETTINGS = 'juying_settings_json';
 const KEY_SHOW_SKIP = 'juying_show_skip_json';
@@ -40,7 +67,7 @@ export class AppSettings {
   @Trace builtinDownload: boolean = true;
   @Trace downloadWifiOnly: boolean = false;  // 下载仅 Wi-Fi：移动网络下不启动/不续传下载
                                              // 内置下载：详情页/播放页显示下载按钮（核心功能默认开，个性设置可关）
-  @Trace videoFit: VideoFit = 'contain';     // 播放画面缩放：contain=适应 contain/cover=裁剪铺满/fill=拉伸
+  @Trace videoFit: VideoFit = 'contain';     // 播放画面比例(取值含义见 VideoFit),全屏播放页与播放设置页可改
   @Trace lineAutoPlay: boolean = true;       // 线路播放：播放失败时自动切换下一条线路
   @Trace danmakuOn: boolean = true;          // 播放页弹幕(B站匿名链路零配置,个性设置可关)
   private skipMap: Record<string, ShowSkipCfg> = {};   // 按剧跳过时长记忆(非响应式,播放页用本地镜像)
@@ -119,7 +146,7 @@ export class AppSettings {
       const dl = obj['builtinDownload'];
       if (typeof dl === 'boolean') { this.builtinDownload = dl; }
       const vf = obj['videoFit'];
-      if (vf === 'contain' || vf === 'cover' || vf === 'fill') { this.videoFit = vf as VideoFit; }
+      if (typeof vf === 'string' && videoFitIndex(vf as VideoFit) >= 0) { this.videoFit = vf as VideoFit; }
       const lap = obj['lineAutoPlay'];
       if (typeof lap === 'boolean') { this.lineAutoPlay = lap; }
       const dw = obj['downloadWifiOnly'];

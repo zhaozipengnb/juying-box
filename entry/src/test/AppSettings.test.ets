@@ -1,6 +1,7 @@
 // AppSettings 单测：默认值 / 装载坏数据降级 / 持久化往返（KVStore 假实现，无 @ohos 依赖）
 import { describe, it, expect } from '@ohos/hypium';
-import { AppSettings, SPEED_OPTIONS, LONG_PRESS_OPTIONS } from '../main/ets/state/AppSettings';
+import { AppSettings, SPEED_OPTIONS, LONG_PRESS_OPTIONS, VIDEO_FIT_OPTIONS, videoFitLabel,
+  videoFitIndex, VideoFitOption } from '../main/ets/state/AppSettings';
 import { KVStore } from '../main/ets/state/ConfigStore';
 
 class MemKV implements KVStore {
@@ -24,6 +25,35 @@ export default function appSettingsTest() {
       expect(s.wallpaper === 'default').assertTrue();
       expect(SPEED_OPTIONS.indexOf(1.0) >= 0).assertTrue();
       expect(LONG_PRESS_OPTIONS.length > 1).assertTrue();
+      expect(s.videoFit === 'contain').assertTrue();
+    });
+    it('video_fit_options', 0, () => {
+      // 选项与顺序:原始、16:9、4:3、填充、裁剪;取值兼容旧数据(contain/cover/fill 未改名)
+      expect(VIDEO_FIT_OPTIONS.length === 5).assertTrue();
+      expect(VIDEO_FIT_OPTIONS.map((o: VideoFitOption): string => o.label).join(',')).assertEqual('原始,16:9,4:3,填充,裁剪');
+      expect(VIDEO_FIT_OPTIONS.map((o: VideoFitOption): string => o.value).join(',')).assertEqual('contain,16:9,4:3,fill,cover');
+      expect(videoFitLabel('16:9')).assertEqual('16:9');
+      expect(videoFitLabel('cover')).assertEqual('裁剪');
+      expect(videoFitLabel('fill')).assertEqual('填充');
+      expect(videoFitIndex('contain')).assertEqual(0);
+      expect(videoFitIndex('cover')).assertEqual(4);
+      // 每个档位都能存能读
+      for (const o of VIDEO_FIT_OPTIONS) {
+        const kv = new MemKV();
+        const s1 = new AppSettings();
+        s1.attach(kv);
+        s1.videoFit = o.value;
+        s1.save();
+        const s2 = new AppSettings();
+        s2.attach(kv);
+        expect(s2.videoFit === o.value).assertTrue();
+      }
+      // 未知取值不接受,保持默认
+      const kv = new MemKV();
+      kv.putSync('juying_settings_json', '{"videoFit":"21:9"}');
+      const s = new AppSettings();
+      s.attach(kv);
+      expect(s.videoFit === 'contain').assertTrue();
     });
     it('save_load_roundtrip', 0, () => {
       const kv = new MemKV();

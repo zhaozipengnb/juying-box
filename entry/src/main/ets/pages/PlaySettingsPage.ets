@@ -3,7 +3,8 @@
 // 注意：显示值一律读 @Local 镜像（V2 保证即时重渲染）；改动同步回 AppSettings 单例持久化。
 // 直接读单例 @Trace 的 @Param 表达式与 @Builder 值传参在本工程均不触发刷新（实测），勿改回。
 import { Nav } from '../nav/Nav';
-import { AppSettings, VideoFit, SPEED_OPTIONS, LONG_PRESS_OPTIONS } from '../state/AppSettings';
+import { AppSettings, VideoFit, VideoFitOption, VIDEO_FIT_OPTIONS, videoFitLabel, videoFitIndex,
+  SPEED_OPTIONS, LONG_PRESS_OPTIONS } from '../state/AppSettings';
 import { SettingRow } from '../components/SettingRow';
 import { OptionPicker, PickerSpec } from '../components/OptionPicker';
 
@@ -65,6 +66,21 @@ export struct PlaySettingsPage {
     };
   }
 
+  // 画面比例(与全屏播放页同一组选项;播放页改了这里经 onChange 镜像同步)
+  private pickVideoFit(): void {
+    this.picker = {
+      title: '画面比例',
+      options: VIDEO_FIT_OPTIONS.map((o: VideoFitOption): string => o.label),
+      index: videoFitIndex(this.videoFit),
+      onPick: (idx: number): void => {
+        if (VIDEO_FIT_OPTIONS[idx] !== undefined) {
+          this.videoFit = VIDEO_FIT_OPTIONS[idx].value;
+          this.sync();
+        }
+      }
+    };
+  }
+
   build() {
     NavDestination() {
       Stack() {
@@ -80,6 +96,8 @@ export struct PlaySettingsPage {
             SettingRow({ label: '长按倍速',
               value: this.longPressSpeed === 0 ? '关闭' : this.longPressSpeed + 'x',
               onTap: (): void => { this.pickLongPress(); } })
+            SettingRow({ label: '画面比例', value: videoFitLabel(this.videoFit),
+              onTap: (): void => { this.pickVideoFit(); } })
             SettingRow({ label: '线路播放', value: this.lineAutoPlay ? '自动' : '手动',
               onTap: (): void => {
                 this.lineAutoPlay = !this.lineAutoPlay;

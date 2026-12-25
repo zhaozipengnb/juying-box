@@ -21,7 +21,7 @@ import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 
 import { AppState } from '../state/AppState';
-import { AppSettings, VideoFit } from '../state/AppSettings';
+import { AppSettings, VideoFit, VIDEO_FIT_OPTIONS, videoFitLabel, videoFitIndex } from '../state/AppSettings';
 import { DownloadManager, DownloadItem } from '../state/DownloadManager';
 import { DanmuItem, BiliSearchItem, BiliPage, biliDanmu, biliDanmuByCid, biliSearchList, biliPagelist, logvarDanmu } from '../net/DanmuApi';
 import { HlsAdFilterServer } from '../net/HlsAdFilterServer';
@@ -76,8 +76,9 @@ export struct PlayerPage {
     return ImageFit.Contain;
   }
 
-  // XComponent 显示尺寸:按视频真实宽高比在容器内缩放(contain/cover),fill 铺满
-  // (竖屏片不再被强制拉伸到全屏;Stack 默认居中负责定位)
+  // XComponent 显示尺寸:AVPlayer 把画面铺满整个 surface,所以"画面比例"全靠 surface 的宽高来定——
+  // contain/cover 按视频真实宽高比在容器内缩放(留黑边/裁边),16:9、4:3 是固定比例的画面框,
+  // fill 铺满 (竖屏片不再被强制拉伸到全屏;Stack 默认居中负责定位)
   private xcW(): Length {
     const w = this.xcDims()[0];
     return w > 0 ? w : '100%' as Length;
@@ -88,9 +89,18 @@ export struct PlayerPage {
     return h > 0 ? h : '100%' as Length;
   }
 
+  // 返回 [宽, 高](vp);[0, 0] 表示铺满容器
   private xcDims(): number[] {
-    if (this.vidW <= 0 || this.vidH <= 0 || this.areaW <= 0 || this.areaH <= 0) { return [0, 0]; }
+    if (this.areaW <= 0 || this.areaH <= 0) { return [0, 0]; }
     if (this.videoFit === 'fill') { return [0, 0]; }
+    // 固定比例画面框:在容器内按该比例取最大的居中矩形(与视频自身比例无关,出画前就能定尺寸)
+    const fixed = this.videoFit === '16:9' ? 16 / 9 : (this.videoFit === '4:3' ? 4 / 3 : 0);
+    if (fixed > 0) {
+      return this.areaW / this.areaH > fixed
+        ? [Math.floor(this.areaH * fixed), Math.floor(this.areaH)]
+        : [Math.floor(this.areaW), Math.floor(this.areaW / fixed)];
+    }
+    if (this.vidW <= 0 || this.vidH <= 0) { return [0, 0]; }
     const den = this.density > 0 ? this.density : 1;
     const vw = this.vidW / den;
     const vh = this.vidH / den;
@@ -1026,6 +1036,13 @@ export struct PlayerPage {
     this.videoFit = this.settings.videoFit;
   }
 
+  // 画面比例:写镜像(画面立即重排)+ 同步单例并落盘(设置页与下次起播沿用)
+  private setVideoFit(fit: VideoFit): void {
+    this.videoFit = fit;
+    this.settings.videoFit = fit;
+    this.settings.save();
+  }
+
   // 取前摄挖孔实际深度(px,自然方向=竖屏的 top 边):横屏时挖孔落在左右缘中部,两侧图标避让用。
   // 取不到挖孔信息(老设备/模拟器)按 40vp 兜底
   private async updateCutoutDepth(): Promise<void> {
@@ -1515,6 +1532,13 @@ export struct PlayerPage {
                       this.engine.setSpeed(this.curSpeed);
                     }
                   };
+                })
+              // 画面比例:点一下按顺序切到下一档(原始 → 16:9 → 4:3 → 填充 → 裁剪 → 原始),不出弹框,
+              // 按钮文字就是当前档位
+              Text(videoFitLabel(this.videoFit)).fontSize(12).fontColor('#FFFFFF')
+                .onClick(() => {
+                  const next = (videoFitIndex(this.videoFit) + 1) % VIDEO_FIT_OPTIONS.length;
+                  this.setVideoFit(VIDEO_FIT_OPTIONS[next].value);
                 })
               Text('刷新').fontSize(12).fontColor('#FFFFFF')
                 .onClick(() => { this.playUrl = ''; this.prepare(); })
